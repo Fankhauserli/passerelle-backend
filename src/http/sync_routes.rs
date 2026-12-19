@@ -1,16 +1,20 @@
 use crate::auth::RequireAdminSync;
 use crate::content::sync::{get_sync_status, store_media_upload, upsert_content_batch};
 use crate::content::SyncContentPayload;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
+use crate::media::validate_media_filename;
 use crate::AppState;
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::body::{to_bytes, Body};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde_json::json;
 use subtle::ConstantTimeEq;
+
+const MAX_AUDIO_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DIAGRAM_BYTES: usize = 16 * 1024 * 1024;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -21,7 +25,8 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/media/{kind}/{filename}",
-            put(sync_media).layer(DefaultBodyLimit::max(64 * 1024 * 1024 + 1024)),
+            // Disable Axum's global extractor limit here and enforce strict per-kind limit before buffering!
+            put(sync_media).layer(DefaultBodyLimit::disable()),
         )
 }
 
@@ -39,20 +44,68 @@ async fn sync_content(
     Json(payload): Json<SyncContentPayload>,
 ) -> AppResult<impl IntoResponse> {
     let result = upsert_content_batch(&state.pool, &payload).await?;
-    Ok(Json(result))
+    let mut opensearch_indexed: Option<usize> = None;
+    if let Some(os) = state.opensearch.as_ref() {
+        match os.bulk_index_curriculum(&payload).await {
+            Ok(count) => {
+                tracing::info!(count, "OpenSearch curriculum bulk index complete");
+                opensearch_indexed = Some(count);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "OpenSearch bulk index failed; Postgres FTS remains active");
+            }
+        }
+    }
+    Ok(Json(json!({
+        "sync_log_id": result.sync_log_id,
+        "upserted": result.upserted,
+        "unchanged": result.unchanged,
+        "deleted": result.deleted,
+        "opensearch_indexed": opensearch_indexed,
+    })))
 }
 
 async fn sync_media(
     State(state): State<AppState>,
     _: RequireAdminSync,
     Path((kind, filename)): Path<(String, String)>,
-    headers: HeaderMap,
-    body: Bytes,
+    req: Request<Body>,
 ) -> AppResult<Response> {
-    // Validate canonical filename and kind BEFORE any DB lookup or header checks.
-    crate::media::validate_media_filename(&kind, &filename)?;
+    // 1. Validate canonical filename and kind BEFORE any DB lookup or buffering.
+    validate_media_filename(&kind, &filename)?;
 
-    // Support idempotent If-None-Match fast skip when SHA-256 already stored
+    let max_bytes = match kind.as_str() {
+        "audio" => MAX_AUDIO_BYTES,
+        "diagrams" => MAX_DIAGRAM_BYTES,
+        _ => return Err(AppError::BadRequest("invalid media kind".into())),
+    };
+
+    let headers = req.headers();
+
+    // 2. Require X-Media-Sha256 header (valid 64-char hex digest) BEFORE buffering.
+    let expected_sha = headers
+        .get("x-media-sha256")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().trim_matches('"').to_ascii_lowercase())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            AppError::Validation("X-Media-Sha256 header (64-char hex) is required".into())
+        })?;
+
+    // 3. Reject oversized Content-Length BEFORE reading the body.
+    if let Some(cl) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+    {
+        if cl > max_bytes {
+            return Err(AppError::PayloadTooLarge(format!(
+                "media file exceeds {max_bytes} bytes limit"
+            )));
+        }
+    }
+
+    // 4. Support idempotent If-None-Match fast skip when SHA-256 already stored.
     if let Some(inm) = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
@@ -75,14 +128,17 @@ async fn sync_media(
         }
     }
 
-    let expected_sha = headers.get("x-media-sha256").and_then(|v| v.to_str().ok());
+    // 5. Buffer body strictly bounded by the per-kind limit (`16 MiB` diagrams, `64 MiB` audio).
+    let body = to_bytes(req.into_body(), max_bytes).await.map_err(|_| {
+        AppError::PayloadTooLarge(format!("media file exceeds {max_bytes} bytes limit"))
+    })?;
 
     let sha256 = store_media_upload(
         &state.pool,
         &state.config.media_root,
         &kind,
         &filename,
-        expected_sha,
+        &expected_sha,
         &body,
     )
     .await?;

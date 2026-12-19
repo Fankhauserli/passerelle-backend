@@ -2,7 +2,9 @@ use metrics_exporter_prometheus::PrometheusBuilder;
 use passerelle_backend::auth::OidcService;
 use passerelle_backend::config::Config;
 use passerelle_backend::db::{connect_pool, prune_expired_auth_rows, run_migrations};
+use passerelle_backend::http::health_routes::metrics_router;
 use passerelle_backend::http::security::RateLimiter;
+use passerelle_backend::search::opensearch::{OpenSearchClient, OpenSearchConfig};
 use passerelle_backend::{build_app, AppState};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -33,10 +35,33 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("failed to install prometheus recorder: {e}"))?;
 
     let oidc = Arc::new(OidcService::new(config.clone()));
+    let opensearch = match config.opensearch_url.as_ref() {
+        Some(url) => match OpenSearchClient::new(OpenSearchConfig {
+            url: url.clone(),
+            username: config.opensearch_username.clone(),
+            password: config.opensearch_password.clone(),
+            ca_cert_path: config.opensearch_ca_cert.clone(),
+        }) {
+            Ok(client) => {
+                tracing::info!(%url, "OpenSearch client initialized with strict TLS");
+                Some(Arc::new(client))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "OpenSearch init failed; falling back to PostgreSQL FTS");
+                None
+            }
+        },
+        None => {
+            tracing::info!("OPENSEARCH_URL unset; using PostgreSQL FTS");
+            None
+        }
+    };
+
     let state = AppState {
         config: config.clone(),
         pool: pool.clone(),
         oidc,
+        opensearch,
         rate_limiter: RateLimiter::new(),
         metrics_handle,
     };
@@ -58,15 +83,30 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    // Dedicated internal metrics listener (separate from public app port)
+    let metrics_addr = SocketAddr::from(([0, 0, 0, 0], config.metrics_port));
+    let metrics_listener = TcpListener::bind(metrics_addr).await?;
+    let metrics_app = metrics_router(state.clone());
+    tracing::info!(%metrics_addr, "internal metrics listener started");
+    let metrics_task = tokio::spawn(async move {
+        let _ = axum::serve(metrics_listener, metrics_app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await;
+    });
+
     let app = build_app(state);
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
     tracing::info!(%addr, "passerelle-backend listening");
 
     let listener = TcpListener::bind(addr).await?;
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
 
+    let _ = metrics_task.await;
     Ok(())
 }
 

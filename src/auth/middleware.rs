@@ -78,6 +78,9 @@ impl FromRequestParts<AppState> for RequireUser {
             // CSRF guard on ALL mutating cookie-authenticated requests
             if is_mutating_method(&parts.method) {
                 check_csrf(&parts.headers, &state.config)?;
+                if let Some(sid) = user.session_id {
+                    crate::auth::session::touch_session(&state.pool, sid).await;
+                }
             }
 
             if state.config.require_project_role

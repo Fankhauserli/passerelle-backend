@@ -114,13 +114,16 @@ mod tests {
         let claims = json!({
             "sub": "user-1",
             "urn:zitadel:iam:org:project:passerelle-proj:roles": {
-                "student": { "org1": "voyagera.ch" },
-                "admin": { "org1": "voyagera.ch" }
+                "passerelle:user": { "org1": "voyagera.ch" },
+                "passerelle:admin": { "org1": "voyagera.ch" }
             }
         });
         assert_eq!(
             extract_project_roles(&claims, "passerelle-proj"),
-            vec!["admin".to_string(), "student".to_string()]
+            vec![
+                "passerelle:admin".to_string(),
+                "passerelle:user".to_string()
+            ]
         );
     }
 
@@ -136,9 +139,10 @@ mod tests {
 
     #[test]
     fn role_check_requires_match() {
-        let req = vec!["student".into(), "admin".into()];
-        assert!(has_required_role(&["student".into()], &req));
-        assert!(has_required_role(&["admin".into()], &req));
+        let req = vec!["passerelle:user".into(), "passerelle:admin".into()];
+        assert!(has_required_role(&["passerelle:user".into()], &req));
+        assert!(has_required_role(&["passerelle:admin".into()], &req));
+        assert!(!has_required_role(&["admin".into()], &req)); // unnamespaced rejected!
         assert!(!has_required_role(&["viewer".into()], &req));
         assert!(!has_required_role(&[], &req));
     }

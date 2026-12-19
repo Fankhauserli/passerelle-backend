@@ -1,21 +1,25 @@
 use crate::config::Config;
 use crate::error::{AppError, AppResult};
 use crate::AppState;
-use axum::body::Body;
-use axum::extract::State;
+use axum::body::{to_bytes, Body};
+use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, HeaderValue, Request, Response};
 use axum::middleware::Next;
+use serde_json::Value;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
+use tower_http::request_id::RequestId;
 
-/// Accepted `X-Requested-With` header values for CSRF protection on cookie mutations.
-pub const ACCEPTED_XR_VALUES: &[&str] = &["passerelle-web", "passerelle"];
+/// Strict CSRF `X-Requested-With` header value per API_CONTRACT.md.
+pub const REQUIRED_X_REQUESTED_WITH: &str = "passerelle-web";
+const MAX_RATE_LIMIT_BUCKETS: usize = 8192;
 
 /// Verify CSRF protection for cookie-authenticated state-changing requests:
 /// 1. Require `Origin` (or fallback `Referer` origin) matching exact configured allowlist.
-/// 2. Require `X-Requested-With` matching `passerelle-web` or `passerelle`.
+/// 2. Require `X-Requested-With: passerelle-web`.
 /// 3. If `Sec-Fetch-Site` is present, reject `cross-site`.
 pub fn check_csrf(headers: &HeaderMap, config: &Config) -> AppResult<()> {
     if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
@@ -59,10 +63,7 @@ pub fn check_csrf(headers: &HeaderMap, config: &Config) -> AppResult<()> {
         .map(str::trim)
         .unwrap_or("");
 
-    if !ACCEPTED_XR_VALUES
-        .iter()
-        .any(|ok| xrw.eq_ignore_ascii_case(ok))
-    {
+    if !xrw.eq_ignore_ascii_case(REQUIRED_X_REQUESTED_WITH) {
         return Err(AppError::CsrfFailed(
             "missing or invalid X-Requested-With header".into(),
         ));
@@ -71,15 +72,89 @@ pub fn check_csrf(headers: &HeaderMap, config: &Config) -> AppResult<()> {
     Ok(())
 }
 
+/// Extract client IP safely for rate limiting.
+/// Uses socket peer IP (`ConnectInfo<SocketAddr>`) by default so spoofed `X-Forwarded-For`
+/// headers are ignored. When `trusted_proxy_count > 0`, reads the hop `trusted_proxy_count`
+/// positions from the RIGHT of `X-Forwarded-For` (never the spoofable leftmost value).
+pub fn extract_client_key(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    trusted_proxy_count: usize,
+) -> String {
+    if trusted_proxy_count > 0 {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            let hops: Vec<&str> = xff
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if hops.len() >= trusted_proxy_count {
+                let idx = hops.len() - trusted_proxy_count;
+                if hops[idx].parse::<std::net::IpAddr>().is_ok() {
+                    return hops[idx].to_string();
+                }
+            }
+        }
+    }
+    peer.map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|| "direct".to_string())
+}
+
 /// Apply OWASP security headers and CSP to every HTTP response.
 pub async fn security_headers_middleware(
     State(state): State<AppState>,
     req: Request<Body>,
     next: Next,
 ) -> Response<Body> {
-    let mut res = next.run(req).await;
-    let headers = res.headers_mut();
+    let req_id = req
+        .extensions()
+        .get::<RequestId>()
+        .and_then(|id| id.header_value().to_str().ok())
+        .map(String::from);
 
+    let mut res = next.run(req).await;
+
+    // Populate `error.request_id` on JSON error responses so clients always receive correlation ID.
+    if res.status().as_u16() >= 400 {
+        let is_json = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("application/json"));
+        if is_json {
+            let corr_id = req_id.or_else(|| {
+                res.headers()
+                    .get("x-request-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from)
+            });
+            if let Some(id_val) = corr_id {
+                let (mut parts, body) = res.into_parts();
+                if let Ok(bytes) = to_bytes(body, 64 * 1024).await {
+                    if let Ok(mut json) = serde_json::from_slice::<Value>(&bytes) {
+                        if let Some(err_obj) = json.get_mut("error").and_then(Value::as_object_mut)
+                        {
+                            err_obj.insert("request_id".into(), Value::String(id_val));
+                            if let Ok(new_bytes) = serde_json::to_vec(&json) {
+                                parts.headers.remove(header::CONTENT_LENGTH);
+                                res = Response::from_parts(parts, Body::from(new_bytes));
+                            } else {
+                                res = Response::from_parts(parts, Body::from(bytes));
+                            }
+                        } else {
+                            res = Response::from_parts(parts, Body::from(bytes));
+                        }
+                    } else {
+                        res = Response::from_parts(parts, Body::from(bytes));
+                    }
+                } else {
+                    res = Response::from_parts(parts, Body::empty());
+                }
+            }
+        }
+    }
+
+    let headers = res.headers_mut();
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -123,7 +198,7 @@ pub async fn security_headers_middleware(
     res
 }
 
-/// Simple per-key fixed-window rate limiter.
+/// Bounded per-key fixed-window rate limiter.
 #[derive(Clone)]
 pub struct RateLimiter {
     buckets: Arc<Mutex<HashMap<String, (Instant, u32)>>>,
@@ -145,9 +220,18 @@ impl RateLimiter {
     pub async fn check(&self, key: &str, max_per_minute: u32) -> Result<(), u64> {
         let mut map = self.buckets.lock().await;
         let now = Instant::now();
-        // Periodically prune stale buckets if map grows large
-        if map.len() > 4096 {
-            map.retain(|_, (started, _)| started.elapsed().as_secs() < 120);
+        if map.len() >= MAX_RATE_LIMIT_BUCKETS {
+            map.retain(|_, (started, _)| started.elapsed().as_secs() < 60);
+            if map.len() >= MAX_RATE_LIMIT_BUCKETS {
+                // Evict oldest window entries to keep memory strictly bounded under flood
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, (started, _))| *started)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                }
+            }
         }
         let entry = map.entry(key.to_string()).or_insert((now, 0));
         if entry.0.elapsed().as_secs() >= 60 {
@@ -169,22 +253,19 @@ pub async fn rate_limit_middleware(
     next: Next,
 ) -> Result<Response<Body>, AppError> {
     let path = req.uri().path();
-    // Skip health & metrics probes
+    // Only lightweight liveness/readiness probes are exempt from rate limiting
     if matches!(
         path,
-        "/healthz" | "/readyz" | "/metrics" | "/api/healthz" | "/api/readyz"
+        "/healthz" | "/readyz" | "/api/healthz" | "/api/readyz"
     ) {
         return Ok(next.run(req).await);
     }
 
-    let client_key = req
-        .headers()
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("unknown");
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0);
+    let client_key = extract_client_key(req.headers(), peer, state.config.trusted_proxy_count);
 
     let (bucket_prefix, limit) = if path.starts_with("/auth/") {
         ("auth", 60)
@@ -261,6 +342,8 @@ mod tests {
         Config {
             db_conn_string: "postgres://localhost/test".into(),
             port: 8080,
+            metrics_port: 9090,
+            trusted_proxy_count: 0,
             oidc_issuer: "https://auth.voyagera.ch".into(),
             oidc_project_id: "p1".into(),
             oidc_client_id: "c1".into(),
@@ -274,14 +357,18 @@ mod tests {
             session_secret: "x".repeat(64),
             sync_admin_token: "t".repeat(64),
             require_project_role: true,
-            required_roles: vec!["student".into(), "admin".into()],
+            required_roles: vec!["passerelle:user".into(), "passerelle:admin".into()],
             session_ttl_days: 14,
             oidc_state_ttl_minutes: 5,
+            opensearch_url: None,
+            opensearch_username: None,
+            opensearch_password: None,
+            opensearch_ca_cert: None,
         }
     }
 
     #[test]
-    fn csrf_accepts_valid_origin_and_header() {
+    fn csrf_accepts_only_documented_header() {
         let mut h = HeaderMap::new();
         h.insert(
             header::ORIGIN,
@@ -290,25 +377,23 @@ mod tests {
         h.insert("x-requested-with", "passerelle-web".parse().unwrap());
         assert!(check_csrf(&h, &cfg()).is_ok());
 
+        // Legacy undocumented value rejected (#31 item #8)
         h.insert("x-requested-with", "passerelle".parse().unwrap());
-        assert!(check_csrf(&h, &cfg()).is_ok());
+        assert!(check_csrf(&h, &cfg()).is_err());
     }
 
     #[test]
     fn csrf_rejects_missing_origin_wrong_origin_or_missing_header() {
         let c = cfg();
-        // Missing origin
         let mut h1 = HeaderMap::new();
         h1.insert("x-requested-with", "passerelle-web".parse().unwrap());
         assert!(check_csrf(&h1, &c).is_err());
 
-        // Evil origin
         let mut h2 = HeaderMap::new();
         h2.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
         h2.insert("x-requested-with", "passerelle-web".parse().unwrap());
         assert!(check_csrf(&h2, &c).is_err());
 
-        // Missing X-Requested-With
         let mut h3 = HeaderMap::new();
         h3.insert(
             header::ORIGIN,
@@ -316,7 +401,6 @@ mod tests {
         );
         assert!(check_csrf(&h3, &c).is_err());
 
-        // Cross-site Sec-Fetch-Site
         let mut h4 = HeaderMap::new();
         h4.insert(
             header::ORIGIN,
@@ -338,5 +422,18 @@ mod tests {
         );
         h.insert("x-requested-with", "passerelle-web".parse().unwrap());
         assert!(check_csrf(&h, &cfg()).is_ok());
+    }
+
+    #[test]
+    fn client_key_ignores_spoofed_leftmost_xff() {
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", "1.2.3.4, 198.51.100.10".parse().unwrap());
+        let peer: SocketAddr = "10.0.0.5:43210".parse().unwrap();
+
+        // Untrusted proxy mode: always use peer IP
+        assert_eq!(extract_client_key(&h, Some(peer), 0), "10.0.0.5");
+
+        // Trusted 1 proxy hop: read rightmost IP, ignoring spoofed leftmost 1.2.3.4
+        assert_eq!(extract_client_key(&h, Some(peer), 1), "198.51.100.10");
     }
 }

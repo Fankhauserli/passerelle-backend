@@ -1,4 +1,3 @@
-use crate::auth::session::ensure_user_milestones;
 use crate::auth::RequireUser;
 use crate::error::{AppError, AppResult};
 use crate::study::grades::{evaluate_bestehensnorm, BestehensnormArea};
@@ -38,7 +37,7 @@ async fn get_dashboard(
     State(state): State<AppState>,
     RequireUser(user): RequireUser,
 ) -> AppResult<Json<Value>> {
-    ensure_user_milestones(&state.pool, user.id).await?;
+    // Read-only GET: default milestones are seeded on login/POST, never mutated on GET.
 
     let totals_row = sqlx::query(
         r#"
@@ -243,6 +242,14 @@ async fn get_dashboard(
         SELECT id, milestone_key, title, target_label, due_date, completed, completed_at, sort_order
         FROM user_milestones
         WHERE user_id = $1
+        UNION ALL
+        SELECT gen_random_uuid() AS id, mt.milestone_key, mt.title, mt.target_label, mt.due_date,
+               false AS completed, NULL::timestamptz AS completed_at, mt.sort_order
+        FROM milestone_templates mt
+        WHERE NOT EXISTS (
+            SELECT 1 FROM user_milestones um
+            WHERE um.user_id = $1 AND um.milestone_key = mt.milestone_key
+        )
         ORDER BY sort_order ASC, due_date ASC NULLS LAST, id ASC
         "#,
     )
@@ -1116,7 +1123,17 @@ async fn search(
 ) -> AppResult<Json<Value>> {
     let raw_q = query.q.as_deref().unwrap_or("").trim();
     if raw_q.is_empty() {
-        return Ok(Json(json!({ "query": "", "total": 0, "results": [] })));
+        let engine = if state.opensearch.is_some() {
+            "opensearch"
+        } else {
+            "postgres"
+        };
+        return Ok(Json(json!({
+            "query": "",
+            "engine": engine,
+            "total": 0,
+            "results": []
+        })));
     }
     let limit = query.limit.unwrap_or(30).clamp(1, 100);
     let offset = query.offset.unwrap_or(0).max(0);
@@ -1124,105 +1141,136 @@ async fn search(
     let kind_filter = query.kind.as_deref().filter(|s| !s.is_empty());
 
     let mut results: Vec<Value> = Vec::new();
+    let mut engine: &'static str = "postgres";
+    let mut used_opensearch = false;
 
-    if matches!(
-        kind_filter,
-        None | Some("chapter") | Some("probetest") | Some("podcast")
-    ) {
-        let doc_rows = sqlx::query(
-            r#"
-            SELECT slug, doc_type, subject_slug, title,
-                   ts_headline('german', plain_text, websearch_to_tsquery('german', $1),
-                               'StartSel=<mark>, StopSel=</mark>, MaxWords=26, MinWords=10') AS snippet,
-                   ts_rank(search_vector, websearch_to_tsquery('german', $1))::float8 AS rank
-            FROM documents
-            WHERE include_in_search = true
-              AND search_vector @@ websearch_to_tsquery('german', $1)
-              AND ($2::text IS NULL OR subject_slug = $2)
-              AND ($3::text IS NULL OR doc_type = $3)
-            ORDER BY rank DESC
-            LIMIT $4 OFFSET $5
-            "#,
-        )
-        .bind(raw_q)
-        .bind(subject)
-        .bind(kind_filter)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&state.pool)
-        .await?;
-
-        for r in doc_rows {
-            results.push(json!({
-                "kind": r.get::<String, _>("doc_type"),
-                "slug": r.get::<String, _>("slug"),
-                "title": r.get::<String, _>("title"),
-                "subject_slug": r.get::<Option<String>, _>("subject_slug"),
-                "snippet": r.get::<String, _>("snippet"),
-                "rank": r.get::<f64, _>("rank"),
-            }));
+    // 1. Try OpenSearch for shared curriculum content (strictly never stores user notes/errors!)
+    if kind_filter != Some("note") {
+        if let Some(os) = state.opensearch.as_ref() {
+            match os.search(raw_q, kind_filter, subject, limit, offset).await {
+                Ok((_total, hits)) => {
+                    used_opensearch = true;
+                    engine = "opensearch";
+                    for h in hits {
+                        results.push(json!({
+                            "kind": h.kind,
+                            "slug": h.slug,
+                            "title": h.title,
+                            "subject_slug": h.subject_slug,
+                            "snippet": h.snippet,
+                            "rank": h.rank,
+                        }));
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "OpenSearch query failed; falling back to PostgreSQL FTS");
+                }
+            }
         }
     }
 
-    if matches!(kind_filter, None | Some("transcript")) {
-        let pod_rows = sqlx::query(
-            r#"
-            SELECT slug, episode_code, subject_slug, title,
-                   ts_rank(search_vector, websearch_to_tsquery('german', $1))::float8 AS rank
-            FROM podcast_episodes
-            WHERE search_vector @@ websearch_to_tsquery('german', $1)
-              AND ($2::text IS NULL OR subject_slug = $2)
-            ORDER BY rank DESC
-            LIMIT 10
-            "#,
-        )
-        .bind(raw_q)
-        .bind(subject)
-        .fetch_all(&state.pool)
-        .await?;
+    // 2. Graceful PostgreSQL FTS fallback when OpenSearch is unset or unavailable
+    if !used_opensearch {
+        if matches!(
+            kind_filter,
+            None | Some("chapter") | Some("probetest") | Some("podcast")
+        ) {
+            let doc_rows = sqlx::query(
+                r#"
+                SELECT slug, doc_type, subject_slug, title,
+                       ts_headline('german', plain_text, websearch_to_tsquery('german', $1),
+                                   'StartSel=<mark>, StopSel=</mark>, MaxWords=26, MinWords=10') AS snippet,
+                       ts_rank(search_vector, websearch_to_tsquery('german', $1))::float8 AS rank
+                FROM documents
+                WHERE include_in_search = true
+                  AND search_vector @@ websearch_to_tsquery('german', $1)
+                  AND ($2::text IS NULL OR subject_slug = $2)
+                  AND ($3::text IS NULL OR doc_type = $3)
+                ORDER BY rank DESC
+                LIMIT $4 OFFSET $5
+                "#,
+            )
+            .bind(raw_q)
+            .bind(subject)
+            .bind(kind_filter)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&state.pool)
+            .await?;
 
-        for r in pod_rows {
-            results.push(json!({
-                "kind": "transcript",
-                "slug": r.get::<String, _>("slug"),
-                "title": format!("{} — {}", r.get::<String, _>("episode_code"), r.get::<String, _>("title")),
-                "subject_slug": r.get::<Option<String>, _>("subject_slug"),
-                "snippet": "",
-                "rank": r.get::<f64, _>("rank"),
-            }));
+            for r in doc_rows {
+                results.push(json!({
+                    "kind": r.get::<String, _>("doc_type"),
+                    "slug": r.get::<String, _>("slug"),
+                    "title": r.get::<String, _>("title"),
+                    "subject_slug": r.get::<Option<String>, _>("subject_slug"),
+                    "snippet": crate::search::opensearch::sanitize_highlight_snippet(&r.get::<String, _>("snippet")),
+                    "rank": r.get::<f64, _>("rank"),
+                }));
+            }
+        }
+
+        if matches!(kind_filter, None | Some("transcript")) {
+            let pod_rows = sqlx::query(
+                r#"
+                SELECT slug, episode_code, subject_slug, title,
+                       ts_rank(search_vector, websearch_to_tsquery('german', $1))::float8 AS rank
+                FROM podcast_episodes
+                WHERE search_vector @@ websearch_to_tsquery('german', $1)
+                  AND ($2::text IS NULL OR subject_slug = $2)
+                ORDER BY rank DESC
+                LIMIT 10
+                "#,
+            )
+            .bind(raw_q)
+            .bind(subject)
+            .fetch_all(&state.pool)
+            .await?;
+
+            for r in pod_rows {
+                results.push(json!({
+                    "kind": "transcript",
+                    "slug": r.get::<String, _>("slug"),
+                    "title": format!("{} — {}", r.get::<String, _>("episode_code"), r.get::<String, _>("title")),
+                    "subject_slug": r.get::<Option<String>, _>("subject_slug"),
+                    "snippet": "",
+                    "rank": r.get::<f64, _>("rank"),
+                }));
+            }
+        }
+
+        if matches!(kind_filter, None | Some("diagram")) {
+            let like_q = format!("%{}%", raw_q.to_lowercase());
+            let diag_rows = sqlx::query(
+                r#"
+                SELECT filename, title, subject_slug
+                FROM media_assets
+                WHERE media_type = 'image'
+                  AND ($2::text IS NULL OR subject_slug = $2)
+                  AND (lower(filename) LIKE $1 OR lower(COALESCE(title, '')) LIKE $1)
+                LIMIT 10
+                "#,
+            )
+            .bind(&like_q)
+            .bind(subject)
+            .fetch_all(&state.pool)
+            .await?;
+
+            for r in diag_rows {
+                let fname: String = r.get("filename");
+                results.push(json!({
+                    "kind": "diagram",
+                    "slug": fname,
+                    "title": r.get::<Option<String>, _>("title").unwrap_or(fname),
+                    "subject_slug": r.get::<Option<String>, _>("subject_slug"),
+                    "snippet": "",
+                    "rank": 0.4,
+                }));
+            }
         }
     }
 
-    if matches!(kind_filter, None | Some("diagram")) {
-        let like_q = format!("%{}%", raw_q.to_lowercase());
-        let diag_rows = sqlx::query(
-            r#"
-            SELECT filename, title, subject_slug
-            FROM media_assets
-            WHERE media_type = 'image'
-              AND ($2::text IS NULL OR subject_slug = $2)
-              AND (lower(filename) LIKE $1 OR lower(COALESCE(title, '')) LIKE $1)
-            LIMIT 10
-            "#,
-        )
-        .bind(&like_q)
-        .bind(subject)
-        .fetch_all(&state.pool)
-        .await?;
-
-        for r in diag_rows {
-            let fname: String = r.get("filename");
-            results.push(json!({
-                "kind": "diagram",
-                "slug": fname,
-                "title": r.get::<Option<String>, _>("title").unwrap_or(fname),
-                "subject_slug": r.get::<Option<String>, _>("subject_slug"),
-                "snippet": "",
-                "rank": 0.4,
-            }));
-        }
-    }
-
+    // 3. Personal user-scoped notes always come strictly from PostgreSQL (filtered by verified user.id).
     if matches!(kind_filter, None | Some("note")) {
         let like_q = format!("%{}%", raw_q.to_lowercase());
         let note_rows = sqlx::query(
@@ -1248,7 +1296,7 @@ async fn search(
                 "slug": r.get::<String, _>("document_slug"),
                 "title": format!("Notiz: {}", r.get::<String, _>("title")),
                 "subject_slug": r.get::<Option<String>, _>("subject_slug"),
-                "snippet": r.get::<String, _>("snippet"),
+                "snippet": crate::search::opensearch::sanitize_highlight_snippet(&r.get::<String, _>("snippet")),
                 "rank": 0.5,
             }));
         }
@@ -1257,6 +1305,7 @@ async fn search(
     let total = results.len();
     Ok(Json(json!({
         "query": raw_q,
+        "engine": engine,
         "total": total,
         "results": results,
     })))

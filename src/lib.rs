@@ -5,12 +5,14 @@ pub mod db;
 pub mod error;
 pub mod http;
 pub mod media;
+pub mod search;
 pub mod study;
 
 use auth::OidcService;
 use config::Config;
 use http::security::RateLimiter;
 use metrics_exporter_prometheus::PrometheusHandle;
+use search::OpenSearchClient;
 use sqlx::PgPool;
 use std::sync::Arc;
 
@@ -19,6 +21,7 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub pool: PgPool,
     pub oidc: Arc<OidcService>,
+    pub opensearch: Option<Arc<OpenSearchClient>>,
     pub rate_limiter: RateLimiter,
     pub metrics_handle: PrometheusHandle,
 }

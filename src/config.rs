@@ -4,11 +4,14 @@ use std::path::PathBuf;
 
 pub const MIN_SYNC_TOKEN_LEN: usize = 32;
 pub const DEFAULT_PORT: u16 = 8080;
+pub const DEFAULT_METRICS_PORT: u16 = 9090;
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub db_conn_string: String,
     pub port: u16,
+    pub metrics_port: u16,
+    pub trusted_proxy_count: usize,
     pub oidc_issuer: String,
     pub oidc_project_id: String,
     pub oidc_client_id: String,
@@ -25,6 +28,10 @@ pub struct Config {
     pub required_roles: Vec<String>,
     pub session_ttl_days: i64,
     pub oidc_state_ttl_minutes: i64,
+    pub opensearch_url: Option<String>,
+    pub opensearch_username: Option<String>,
+    pub opensearch_password: Option<String>,
+    pub opensearch_ca_cert: Option<String>,
 }
 
 impl Config {
@@ -37,6 +44,16 @@ impl Config {
             .ok()
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(DEFAULT_PORT);
+
+        let metrics_port = env::var("METRICS_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(DEFAULT_METRICS_PORT);
+
+        let trusted_proxy_count = env::var("TRUSTED_PROXY_COUNT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
 
         let oidc_issuer = env::var("OIDC_ISSUER")
             .context("OIDC_ISSUER must be set")?
@@ -89,7 +106,12 @@ impl Config {
                     .filter(|r| !r.is_empty())
                     .collect::<Vec<_>>()
             })
-            .unwrap_or_else(|_| vec!["student".to_string(), "admin".to_string()]);
+            .unwrap_or_else(|_| {
+                vec![
+                    "passerelle:user".to_string(),
+                    "passerelle:admin".to_string(),
+                ]
+            });
 
         let session_ttl_days = env::var("SESSION_TTL_DAYS")
             .ok()
@@ -103,9 +125,26 @@ impl Config {
             .filter(|v| *v > 0 && *v <= 15)
             .unwrap_or(5);
 
+        let opensearch_url = env::var("OPENSEARCH_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let opensearch_username = env::var("OPENSEARCH_USERNAME")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let opensearch_password = env::var("OPENSEARCH_PASSWORD")
+            .ok()
+            .filter(|v| !v.is_empty());
+        let opensearch_ca_cert = env::var("OPENSEARCH_CA_CERT")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+
         Ok(Self {
             db_conn_string,
             port,
+            metrics_port,
+            trusted_proxy_count,
             oidc_issuer,
             oidc_project_id,
             oidc_client_id,
@@ -122,6 +161,10 @@ impl Config {
             required_roles,
             session_ttl_days,
             oidc_state_ttl_minutes,
+            opensearch_url,
+            opensearch_username,
+            opensearch_password,
+            opensearch_ca_cert,
         })
     }
 
@@ -170,6 +213,8 @@ mod tests {
         Config {
             db_conn_string: "postgres://localhost/test".into(),
             port: 8080,
+            metrics_port: 9090,
+            trusted_proxy_count: 0,
             oidc_issuer: "https://auth.voyagera.ch".into(),
             oidc_project_id: "proj-123".into(),
             oidc_client_id: "web-client".into(),
@@ -186,9 +231,13 @@ mod tests {
             session_secret: "s".repeat(64),
             sync_admin_token: "t".repeat(64),
             require_project_role: true,
-            required_roles: vec!["student".into(), "admin".into()],
+            required_roles: vec!["passerelle:user".into(), "passerelle:admin".into()],
             session_ttl_days: 14,
             oidc_state_ttl_minutes: 5,
+            opensearch_url: None,
+            opensearch_username: None,
+            opensearch_password: None,
+            opensearch_ca_cert: None,
         }
     }
 

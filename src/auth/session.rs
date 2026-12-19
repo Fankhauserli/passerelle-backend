@@ -195,12 +195,7 @@ pub async fn lookup_session(pool: &PgPool, raw_token: &str) -> AppResult<Option<
         return Ok(None);
     };
 
-    // Update last_seen_at best-effort
     let session_id: Uuid = row.try_get("session_id")?;
-    let _ = sqlx::query("UPDATE sessions SET last_seen_at = now() WHERE id = $1")
-        .bind(session_id)
-        .execute(pool)
-        .await;
 
     Ok(Some(AuthUser {
         id: row.try_get("user_id")?,
@@ -211,6 +206,13 @@ pub async fn lookup_session(pool: &PgPool, raw_token: &str) -> AppResult<Option<
         auth_method: Some(AuthMethod::Cookie),
         session_id: Some(session_id),
     }))
+}
+
+pub async fn touch_session(pool: &PgPool, session_id: Uuid) {
+    let _ = sqlx::query("UPDATE sessions SET last_seen_at = now() WHERE id = $1")
+        .bind(session_id)
+        .execute(pool)
+        .await;
 }
 
 pub async fn revoke_session(pool: &PgPool, raw_token: &str) -> AppResult<()> {

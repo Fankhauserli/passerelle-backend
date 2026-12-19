@@ -6,17 +6,24 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::json;
 
+/// Public health probes only (no `/metrics` on public port).
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .route("/metrics", get(metrics_handler))
 }
 
 pub fn api_router() -> Router<AppState> {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+}
+
+/// Dedicated internal metrics listener router (bound to `METRICS_PORT`, default `9090`).
+pub fn metrics_router(state: AppState) -> Router {
+    Router::new()
+        .route("/metrics", get(metrics_handler))
+        .with_state(state)
 }
 
 async fn healthz() -> impl IntoResponse {

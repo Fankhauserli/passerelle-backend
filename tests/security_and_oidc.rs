@@ -108,6 +108,8 @@ fn make_config(issuer: &str) -> Arc<Config> {
     Arc::new(Config {
         db_conn_string: "postgres://localhost/test".into(),
         port: 8080,
+        metrics_port: 9090,
+        trusted_proxy_count: 0,
         oidc_issuer: issuer.into(),
         oidc_project_id: "proj-passerelle".into(),
         oidc_client_id: "web-client".into(),
@@ -121,9 +123,13 @@ fn make_config(issuer: &str) -> Arc<Config> {
         session_secret: "s".repeat(64),
         sync_admin_token: "t".repeat(64),
         require_project_role: true,
-        required_roles: vec!["student".into(), "admin".into()],
+        required_roles: vec!["passerelle:user".into(), "passerelle:admin".into()],
         session_ttl_days: 14,
         oidc_state_ttl_minutes: 5,
+        opensearch_url: None,
+        opensearch_username: None,
+        opensearch_password: None,
+        opensearch_ca_cert: None,
     })
 }
 
@@ -153,7 +159,7 @@ fn base_claims(issuer: &str, aud: &str, exp_offset_secs: i64) -> Value {
         "nbf": now - 5,
         "exp": (Utc::now() + Duration::seconds(exp_offset_secs)).timestamp(),
         "urn:zitadel:iam:org:project:proj-passerelle:roles": {
-            "student": { "org1": "voyagera.ch" }
+            "passerelle:user": { "org1": "voyagera.ch" }
         }
     })
 }
@@ -179,7 +185,7 @@ async fn verifies_rs256_es256_eddsa_and_extracts_project_roles() {
         let token = encode(&h, &claims, key).unwrap();
         let verified = oidc.verify_jwt(&token, &auds, None).await.unwrap();
         assert_eq!(verified.sub, "user-42");
-        assert_eq!(verified.roles, vec!["student".to_string()]);
+        assert_eq!(verified.roles, vec!["passerelle:user".to_string()]);
     }
 }
 
@@ -290,4 +296,177 @@ async fn unnamespaced_groups_yield_empty_roles_fail_closed() {
     let tok = encode(&h, &claims, &rsa_key).unwrap();
     let verified = oidc.verify_jwt(&tok, &auds, None).await.unwrap();
     assert!(verified.roles.is_empty());
+}
+
+fn build_test_app(issuer: &str) -> axum::Router {
+    let cfg = make_config(issuer);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/nonexistent")
+        .expect("lazy pool");
+    let oidc = Arc::new(make_oidc(issuer, std::time::Duration::from_secs(0)));
+    let metrics_handle = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .build_recorder()
+        .handle();
+    let state = passerelle_backend::AppState {
+        config: cfg,
+        pool,
+        oidc,
+        opensearch: None,
+        rate_limiter: passerelle_backend::http::security::RateLimiter::new(),
+        metrics_handle,
+    };
+    passerelle_backend::build_app(state)
+}
+
+#[tokio::test]
+async fn router_enforces_unauth_401_request_id_and_hides_metrics() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let app = build_test_app("https://auth.voyagera.ch");
+
+    for path in [
+        "/api/me",
+        "/api/dashboard",
+        "/api/media/audio/EP01_Test.mp3",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "path={path}");
+
+        let hdr_id = resp
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("x-request-id header must be present")
+            .to_string();
+        assert_eq!(
+            resp.headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+
+        let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(json["error"]["code"], "UNAUTHORIZED");
+        assert_eq!(
+            json["error"]["request_id"].as_str(),
+            Some(hdr_id.as_str()),
+            "error.request_id must match x-request-id header"
+        );
+    }
+
+    // Public app port must NOT expose /metrics (#31 item #11)
+    let metrics_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn router_sync_rejects_cookie_missing_sha_and_traversal() {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use tower::ServiceExt;
+
+    let app = build_test_app("https://auth.voyagera.ch");
+    let valid_token = "t".repeat(64);
+
+    // Cookie session NEVER accepted on /api/admin/sync/*
+    let cookie_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/admin/sync/status")
+                .header("cookie", "__Host-passerelle_session=fake-cookie")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cookie_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Invalid sync token rejected
+    let bad_tok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/admin/sync/status")
+                .header("x-sync-token", "wrong-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_tok_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Missing X-Media-Sha256 rejected with 422 BEFORE buffering (#31 item #9)
+    let no_sha_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/admin/sync/media/diagrams/Grafik_Test.png")
+                .header("x-sync-token", &valid_token)
+                .body(Body::from(vec![1u8, 2, 3]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_sha_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Oversized diagram Content-Length rejected with 413 BEFORE buffering (#31 item #10)
+    let too_big_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/admin/sync/media/diagrams/Grafik_Huge.png")
+                .header("x-sync-token", &valid_token)
+                .header("x-media-sha256", "a".repeat(64))
+                .header("content-length", (16 * 1024 * 1024 + 1).to_string())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(too_big_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Path traversal via encoded slash rejected before FS
+    let traversal_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/admin/sync/media/audio/..%2f..%2fetc%2fpasswd")
+                .header("x-sync-token", &valid_token)
+                .header("x-media-sha256", "a".repeat(64))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        traversal_resp.status() == StatusCode::BAD_REQUEST
+            || traversal_resp.status() == StatusCode::NOT_FOUND
+    );
 }

@@ -1,7 +1,7 @@
 use crate::auth::oidc::{generate_random_token, pkce_s256_challenge, sanitize_return_to};
 use crate::auth::session::{
     build_clear_session_cookie, build_session_cookie, consume_oidc_state, create_rotated_session,
-    extract_session_cookie, revoke_session, store_oidc_state, upsert_user,
+    ensure_user_milestones, extract_session_cookie, revoke_session, store_oidc_state, upsert_user,
 };
 use crate::auth::{has_required_role, RequireUser};
 use crate::error::{AppError, AppResult};
@@ -134,6 +134,8 @@ async fn callback(
         &claims.roles,
     )
     .await?;
+
+    ensure_user_milestones(&state.pool, user_id).await?;
 
     let previous_token = extract_session_cookie(&headers, &state.config);
     let user_agent = headers

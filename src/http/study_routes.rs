@@ -251,12 +251,20 @@ async fn list_milestones(
     State(state): State<AppState>,
     RequireUser(user): RequireUser,
 ) -> AppResult<Json<Value>> {
-    ensure_user_milestones(&state.pool, user.id).await?;
+    // Strictly read-only GET: unmaterialized templates are unioned in memory without DB writes.
     let rows = sqlx::query(
         r#"
         SELECT id, milestone_key, title, target_label, due_date, completed, completed_at, sort_order
         FROM user_milestones
         WHERE user_id = $1
+        UNION ALL
+        SELECT gen_random_uuid() AS id, mt.milestone_key, mt.title, mt.target_label, mt.due_date,
+               false AS completed, NULL::timestamptz AS completed_at, mt.sort_order
+        FROM milestone_templates mt
+        WHERE NOT EXISTS (
+            SELECT 1 FROM user_milestones um
+            WHERE um.user_id = $1 AND um.milestone_key = mt.milestone_key
+        )
         ORDER BY sort_order ASC, due_date ASC NULLS LAST, id ASC
         "#,
     )
@@ -297,6 +305,7 @@ async fn create_milestone(
     if body.title.trim().is_empty() {
         return Err(AppError::Validation("title is required".into()));
     }
+    ensure_user_milestones(&state.pool, user.id).await?;
     let r = sqlx::query(
         r#"
         INSERT INTO user_milestones (user_id, title, target_label, due_date, sort_order)

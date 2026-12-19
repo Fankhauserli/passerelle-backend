@@ -494,7 +494,7 @@ pub async fn store_media_upload(
     media_root: &Path,
     kind: &str,
     filename: &str,
-    expected_sha256: Option<&str>,
+    expected_sha256: &str,
     bytes: &[u8],
 ) -> AppResult<String> {
     let mime = validate_media_filename(kind, filename)?;
@@ -509,15 +509,22 @@ pub async fn store_media_upload(
         )));
     }
 
+    let norm_expected = expected_sha256
+        .trim()
+        .trim_matches('"')
+        .to_ascii_lowercase();
+    if norm_expected.len() != 64 || !norm_expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::Validation(
+            "X-Media-Sha256 header (64-char hex) is required".into(),
+        ));
+    }
+
     let actual_sha = hex::encode(Sha256::digest(bytes));
-    if let Some(expected) = expected_sha256 {
-        let norm_expected = expected.trim().trim_matches('"').to_ascii_lowercase();
-        let eq: bool = actual_sha.as_bytes().ct_eq(norm_expected.as_bytes()).into();
-        if !eq {
-            return Err(AppError::Validation(
-                "X-Media-Sha256 does not match uploaded body".into(),
-            ));
-        }
+    let eq: bool = actual_sha.as_bytes().ct_eq(norm_expected.as_bytes()).into();
+    if !eq {
+        return Err(AppError::Validation(
+            "X-Media-Sha256 does not match uploaded body".into(),
+        ));
     }
 
     let target_dir = media_root.join(kind);
