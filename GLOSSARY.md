@@ -1,0 +1,25 @@
+# Passerelle 2027 — Ubiquitous Domain Glossary (`GLOSSARY.md`)
+
+Shared vocabulary across backend schema, API contracts, frontend UI, vault parser, and tests. Use these exact German/Swiss terms (or their explicit code identifiers) everywhere.
+
+| Term | Code Identifier | Definition |
+|---|---|---|
+| **Passerelle (SBFI / SMK)** | `passerelle` | Swiss supplementary exam granting holders of a Berufsmaturität / Fachmaturität general admission to universities, ETH/EPFL, and PH. Overseen by SMK, organized by SBFI. Target session: **Sommersession 2027** (Regionalgeografie focus: **China**). |
+| **Prüfungsbereich** | `pruefungsbereich` | One of the **5** equally weighted (1/5 each) exam areas: `mathematik` (3h + 15m oral), `naturwissenschaften` (4h written: 1/3 Bio, 1/3 Chemie, 1/3 Physik), `geistes_sozial` (4h written: 1/2 Geschichte, 1/2 Geografie), `deutsch` (4h + 15m oral), `englisch` (3h + 15m oral). |
+| **Fach** | `subject` (`subjects`) | One of the **8** study subjects in the vault: Mathematik (`01`), Physik (`02`), Chemie (`03`), Biologie (`04`), Geschichte (`05`), Geografie (`06`), Deutsch (`07`), Englisch (`08`). |
+| **Kapitel** | `chapter` (`documents` where `doc_type='chapter'`) | One of the **63** structured learning units across the 8 subjects, each with YAML frontmatter (`subject`, `chapter`, `bm_gap`, `status`, `estimated_hours`), Lernziele, theory, worked examples, collapsible exercises, `#flashcards`, and cross-links. |
+| **MOC (Map of Content)** | `moc` (`doc_type='moc'`) | Subject/collection index note (`00_MOC_*.md`; 12 total across subjects, probetests, podcasts, diagrams). |
+| **Lernziel** | `objective` (`chapter_objectives`) | An SMK curriculum checkbox (`- [ ] ...`) under `## Lernziele` in a chapter. **366** total across 63 chapters, individually trackable per user via deterministic `stable_key`. |
+| **BM-Gap** | `bm_gap` | Estimated knowledge gap for a GIBB Bern Technische BM (TALS) graduate: `niedrig` (low), `mittel` (medium), `hoch` (high), `sehr hoch` (very high — e.g., Biologie & Geografie). |
+| **Kapitelstatus** | `status` | Learner mastery state per chapter/document: `offen` (not started), `in_arbeit` (in progress), `wiederholen` (needs review), `gemeistert` (mastered). |
+| **Bestehensnorm** | `bestehensnorm` | Official SBFI/SMK pass rule: **all three** must hold simultaneously: (1) sum of the 5 area grades `>= 20.0`, (2) at most **2** grades `< 4.0`, (3) no grade `< 2.0`. Grades round to half-points (`0.5`). |
+| **Probetest** | `probetest` (`probetest_meta` / `probetest_attempts`) | One of the **5** full-length SBFI/SMK mock exams in `09_Probetests/` simulating real durations, point distributions, allowed aids, Musterlösungen, and oral prompts. |
+| **Musterlösung** | `solution` (collapsible `[!success]-` callout) | Worked reference solution or grading rubric hidden behind a collapsible `[!success]-` callout until explicitly revealed by the learner. |
+| **Fehlerprotokoll** | `fehlerprotokoll` (`fehlerprotokoll_entries`) | Structured error log (based on `Template_Fehlerprotokoll.md`) capturing task reference, error category (`wissensluecke`, `fluechtigkeit`, `zeit`, `lesefehler`), root cause, correct principle, and resolution state. |
+| **Lektüre** | `lektuere` (`lektuere_books`) | Reading-list book dossier (based on `Template_Lektuere_Buchnotiz.md`) for Deutsch or Englisch oral exam works (context, plot, characters, motifs, style, key quotes, oral self-test questions). |
+| **Wochenreview** | `wochenreview` (`wochenreviews`) | Weekly reflection record (based on `Template_Wochenreview.md`) keyed by ISO year + calendar week (`iso_year`, `iso_week`), logging hours, pages read, finished chapters, wins, hurdles, and next week's priorities. |
+| **Podcast-Episode** | `podcast_episode` (`podcast_episodes`) | One of **25** two-host German study audio episodes (`EP01`–`EP25`, hosts **LINA** & **ALEX**), each pairing an MP3 file (`10_Podcasts/Audio/`), Markdown overview (`10_Podcasts/EP*.md`), and structured JSON transcript (`10_Podcasts/Skripte_JSON/`). |
+| **Grafik / Skizze** | `diagram` (`media_assets` where `media_type='image'`) | One of **58** visual study assets in `98_Skizzen/`: **48** generated/curated infographics (`Grafik_*`) and **10** reference/historical photos (`Foto_*`). |
+| **Karteikarte** | `flashcard` (`vault_flashcards` / `user_flashcards`) | Active-recall Q/A card parsed from `#flashcards` sections (`**Q** :: A`, **449** vault cards) or created by the user, scheduled using the **SM-2** spaced-repetition algorithm (`repetitions`, `interval_days`, `ease_factor`, `due_at`). |
+| **Meilenstein** | `milestone` (`user_milestones`) | High-level study/administrative deadline (8 seeded from `00_HOME_Passerelle_2027.md`, e.g., SBFI registration `20.04.–01.06.2027`, plus user-defined milestones). |
+| **NotebookLM-Paket** | `bundle` (`doc_type='bundle'`) | One of 8 concatenated per-subject Markdown files in `10_Podcasts/NotebookLM_Pakete/`. Excluded from chapter counts, flashcard extraction, Lernziele counts, and default search to avoid duplicating chapter content. |
