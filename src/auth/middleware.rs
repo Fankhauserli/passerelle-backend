@@ -1,0 +1,145 @@
+use crate::auth::session::{extract_session_cookie, lookup_session, upsert_user};
+use crate::auth::{has_required_role, verify_sync_token_ct, AuthMethod, AuthUser};
+use crate::error::AppError;
+use crate::http::security::check_csrf;
+use crate::AppState;
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
+use axum::http::{header, Method};
+
+/// Authenticated learner (cookie BFF OR Capacitor Bearer JWT).
+/// Enforces:
+/// 1. Valid session or verified asymmetric JWT (`iss`, `aud`, `exp`, `nbf`, `sub`).
+/// 2. Strict per-project role isolation when `config.require_project_role == true`.
+/// 3. CSRF Origin/Referer + `X-Requested-With` guard on all cookie-authenticated mutations.
+#[derive(Debug, Clone)]
+pub struct RequireUser(pub AuthUser);
+
+impl FromRequestParts<AppState> for RequireUser {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let auth_header = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+
+        let user = if let Some(raw_auth) = auth_header {
+            let Some(bearer) = raw_auth
+                .strip_prefix("Bearer ")
+                .or_else(|| raw_auth.strip_prefix("bearer "))
+            else {
+                return Err(AppError::Unauthorized(
+                    "invalid Authorization scheme".into(),
+                ));
+            };
+            let token = bearer.trim();
+            if token.is_empty() {
+                return Err(AppError::Unauthorized("empty bearer token".into()));
+            }
+            let auds = state.oidc.bearer_audiences();
+            let claims = state.oidc.verify_jwt(token, &auds, None).await?;
+
+            if state.config.require_project_role
+                && !has_required_role(&claims.roles, &state.config.required_roles)
+            {
+                return Err(AppError::Forbidden("missing required project role".into()));
+            }
+
+            let user_id = upsert_user(
+                &state.pool,
+                &claims.sub,
+                claims.email.as_deref(),
+                claims.display_name.as_deref(),
+                &claims.roles,
+            )
+            .await?;
+
+            AuthUser {
+                id: user_id,
+                zitadel_sub: claims.sub,
+                email: claims.email,
+                display_name: claims.display_name,
+                roles: claims.roles,
+                auth_method: Some(AuthMethod::BearerJwt),
+                session_id: None,
+            }
+        } else {
+            let Some(cookie_token) = extract_session_cookie(&parts.headers, &state.config) else {
+                return Err(AppError::Unauthorized("authentication required".into()));
+            };
+            let Some(user) = lookup_session(&state.pool, &cookie_token).await? else {
+                return Err(AppError::Unauthorized("invalid or expired session".into()));
+            };
+
+            // CSRF guard on ALL mutating cookie-authenticated requests
+            if is_mutating_method(&parts.method) {
+                check_csrf(&parts.headers, &state.config)?;
+            }
+
+            if state.config.require_project_role
+                && !has_required_role(&user.roles, &state.config.required_roles)
+            {
+                return Err(AppError::Forbidden("missing required project role".into()));
+            }
+
+            user
+        };
+
+        Ok(RequireUser(user))
+    }
+}
+
+/// Separate admin sync auth extractor: ONLY accepts `SYNC_ADMIN_TOKEN`
+/// via `Authorization: Bearer <token>` or `X-Sync-Token`, compared constant-time.
+/// Cookie sessions are NEVER accepted.
+#[derive(Debug, Clone, Copy)]
+pub struct RequireAdminSync;
+
+impl FromRequestParts<AppState> for RequireAdminSync {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let presented = parts
+            .headers
+            .get("x-sync-token")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                parts
+                    .headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| {
+                        v.strip_prefix("Bearer ")
+                            .or_else(|| v.strip_prefix("bearer "))
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+
+        let Some(token) = presented else {
+            return Err(AppError::Unauthorized("sync token required".into()));
+        };
+
+        if !verify_sync_token_ct(token, &state.config.sync_admin_token) {
+            return Err(AppError::Unauthorized("invalid sync token".into()));
+        }
+
+        Ok(RequireAdminSync)
+    }
+}
+
+pub fn is_mutating_method(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    )
+}

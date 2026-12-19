@@ -1,0 +1,95 @@
+use passerelle_backend::content::parser::parse_vault;
+use std::path::Path;
+
+#[test]
+fn parses_real_passerelle_vault_with_full_parity() {
+    let vault = Path::new("/home/fankhauserli/Work/Obsidian/Pasarelle");
+    if !vault.is_dir() {
+        eprintln!("skipping vault parity test (vault not mounted in CI)");
+        return;
+    }
+
+    let parsed = parse_vault(vault).expect("vault parse must succeed");
+    let s = &parsed.stats;
+
+    assert_eq!(s.markdown_files, 123, "expected 123 markdown files");
+    assert_eq!(s.chapters, 63, "expected 63 study chapters");
+    assert_eq!(
+        s.bundles_excluded, 8,
+        "expected 8 NotebookLM bundles excluded"
+    );
+    assert_eq!(s.probetests, 5, "expected 5 probetests");
+    assert_eq!(s.podcasts, 25, "expected 25 podcast episodes");
+    assert_eq!(s.transcript_turns, 1850, "expected 1850 transcript turns");
+    assert!(
+        s.total_audio_seconds > 10_000,
+        "expected real MP3 duration > 10,000s, got {}",
+        s.total_audio_seconds
+    );
+    assert_eq!(s.diagrams, 58, "expected 58 diagrams/photos");
+    assert_eq!(s.objectives, 366, "expected 366 Lernziele checkboxes");
+    assert_eq!(s.flashcards, 449, "expected 449 flashcards");
+    assert_eq!(s.milestones, 8, "expected 8 milestones from 00_HOME");
+    assert_eq!(
+        s.wikilinks_unresolved, 0,
+        "expected 0 unresolved wikilinks after \\| unescaping"
+    );
+    assert!(
+        s.schedule_weeks >= 10,
+        "expected schedule weeks parsed from 03_Zeitplan"
+    );
+    assert!(
+        s.structured_sections >= 200,
+        "expected structured concept sections, got {}",
+        s.structured_sections
+    );
+    assert!(
+        s.structured_exercises >= 100,
+        "expected structured exercises, got {}",
+        s.structured_exercises
+    );
+    assert!(
+        s.chapters_with_labs >= 12,
+        "expected chapters mapped to 12 interactive labs, got {}",
+        s.chapters_with_labs
+    );
+
+    // Spot-check chapter structured payload (Bio 01 Zelle has cell-3d, podcast, figure, GIBB context, exercises)
+    let bio1 = parsed
+        .payload
+        .documents
+        .iter()
+        .find(|d| d.slug == "01_Zellbiologie_und_Biomembranen")
+        .expect("bio ch1 missing");
+    assert_eq!(bio1.structured_json["lab_ids"][0], "cell-3d");
+    assert!(bio1.structured_json["gibb_context"].as_str().is_some());
+    assert!(!bio1.structured_json["linked_podcasts"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(!bio1.structured_json["featured_figures"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(!bio1.structured_json["exercises"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(!bio1.structured_json["lernziele"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(!bio1.structured_json["chapter_flashcards"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // Ensure NotebookLM bundles are excluded from default search
+    let bundles_searchable = parsed
+        .payload
+        .documents
+        .iter()
+        .filter(|d| d.doc_type == "bundle" && d.include_in_search)
+        .count();
+    assert_eq!(bundles_searchable, 0);
+}

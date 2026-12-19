@@ -1,0 +1,272 @@
+use crate::auth::oidc::{generate_random_token, pkce_s256_challenge, sanitize_return_to};
+use crate::auth::session::{
+    build_clear_session_cookie, build_session_cookie, consume_oidc_state, create_rotated_session,
+    extract_session_cookie, revoke_session, store_oidc_state, upsert_user,
+};
+use crate::auth::{has_required_role, RequireUser};
+use crate::error::{AppError, AppResult};
+use crate::AppState;
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sqlx::Row;
+
+pub fn auth_router() -> Router<AppState> {
+    Router::new()
+        .route("/login", get(login))
+        .route("/callback", get(callback))
+        .route("/logout", post(logout))
+}
+
+pub fn api_router() -> Router<AppState> {
+    Router::new().route("/me", get(get_me).patch(patch_me))
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginQuery {
+    return_to: Option<String>,
+}
+
+async fn login(
+    State(state): State<AppState>,
+    Query(query): Query<LoginQuery>,
+) -> AppResult<Redirect> {
+    let return_to = sanitize_return_to(query.return_to.as_deref());
+    let oauth_state = generate_random_token(32);
+    let nonce = generate_random_token(32);
+    let pkce_verifier = generate_random_token(48);
+    let challenge = pkce_s256_challenge(&pkce_verifier);
+
+    store_oidc_state(
+        &state.pool,
+        &oauth_state,
+        &nonce,
+        &pkce_verifier,
+        &return_to,
+        state.config.oidc_state_ttl_minutes,
+    )
+    .await?;
+
+    let auth_url = state
+        .oidc
+        .build_authorization_url(&oauth_state, &nonce, &challenge)
+        .await?;
+
+    Ok(Redirect::to(&auth_url))
+}
+
+#[derive(Debug, Deserialize)]
+struct CallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+async fn callback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<CallbackQuery>,
+) -> AppResult<Response> {
+    if let Some(err) = query.error {
+        tracing::warn!(oidc_error = %err, "OIDC provider returned error");
+        return Err(AppError::Unauthorized(
+            "authentication cancelled or failed".into(),
+        ));
+    }
+
+    let oauth_state = query
+        .state
+        .as_deref()
+        .ok_or_else(|| AppError::Unauthorized("missing OAuth state".into()))?;
+    let code = query
+        .code
+        .as_deref()
+        .ok_or_else(|| AppError::Unauthorized("missing authorization code".into()))?;
+
+    let consumed = consume_oidc_state(&state.pool, oauth_state).await?;
+    let tokens = state
+        .oidc
+        .exchange_code(code, &consumed.pkce_verifier)
+        .await?;
+
+    let id_token = tokens
+        .id_token
+        .as_deref()
+        .ok_or_else(|| AppError::Unauthorized("missing id_token from provider".into()))?;
+
+    let id_audiences = vec![state.config.oidc_client_id.clone()];
+    let mut claims = state
+        .oidc
+        .verify_jwt(id_token, &id_audiences, Some(&consumed.nonce))
+        .await?;
+
+    // Zitadel sometimes carries project roles in access_token if not asserted in id_token
+    if claims.roles.is_empty() {
+        let access_auds = state.oidc.bearer_audiences();
+        if let Ok(access_claims) = state
+            .oidc
+            .verify_jwt(&tokens.access_token, &access_auds, None)
+            .await
+        {
+            if access_claims.sub == claims.sub && !access_claims.roles.is_empty() {
+                claims.roles = access_claims.roles;
+            }
+        }
+    }
+
+    if state.config.require_project_role
+        && !has_required_role(&claims.roles, &state.config.required_roles)
+    {
+        return Err(AppError::Forbidden(
+            "account lacks required Passerelle project role".into(),
+        ));
+    }
+
+    let user_id = upsert_user(
+        &state.pool,
+        &claims.sub,
+        claims.email.as_deref(),
+        claims.display_name.as_deref(),
+        &claims.roles,
+    )
+    .await?;
+
+    let previous_token = extract_session_cookie(&headers, &state.config);
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
+
+    let (raw_session, _exp) = create_rotated_session(
+        &state.pool,
+        user_id,
+        &claims.sub,
+        &claims.roles,
+        previous_token.as_deref(),
+        user_agent,
+        state.config.session_ttl_days,
+    )
+    .await?;
+
+    let cookie = build_session_cookie(
+        &state.config,
+        &raw_session,
+        state.config.session_ttl_days * 86_400,
+    );
+    let safe_return = sanitize_return_to(Some(&consumed.return_to));
+    let redirect_target = format!("{}{}", state.config.frontend_origin, safe_return);
+
+    let mut resp = (StatusCode::FOUND, [(header::LOCATION, redirect_target)]).into_response();
+    if let Ok(val) = cookie.parse() {
+        resp.headers_mut().append(header::SET_COOKIE, val);
+    }
+    Ok(resp)
+}
+
+async fn logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RequireUser(user): RequireUser,
+) -> AppResult<Response> {
+    if user.auth_method == Some(crate::auth::AuthMethod::Cookie) {
+        if let Some(raw_token) = extract_session_cookie(&headers, &state.config) {
+            revoke_session(&state.pool, &raw_token).await?;
+        }
+    }
+    let logout_url = state.oidc.end_session_url().await;
+    let clear_cookie = build_clear_session_cookie(&state.config);
+    let mut resp = (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "logout_url": logout_url })),
+    )
+        .into_response();
+    if let Ok(val) = clear_cookie.parse() {
+        resp.headers_mut().append(header::SET_COOKIE, val);
+    }
+    Ok(resp)
+}
+
+#[derive(Debug, Serialize)]
+struct MeResponse {
+    id: uuid::Uuid,
+    email: Option<String>,
+    display_name: Option<String>,
+    preferred_lang: String,
+    theme: String,
+    roles: Vec<String>,
+}
+
+async fn get_me(
+    State(state): State<AppState>,
+    RequireUser(user): RequireUser,
+) -> AppResult<Json<MeResponse>> {
+    let row = sqlx::query(
+        "SELECT email, display_name, preferred_lang, theme, roles FROM users WHERE id = $1",
+    )
+    .bind(user.id)
+    .fetch_one(&state.pool)
+    .await?;
+
+    Ok(Json(MeResponse {
+        id: user.id,
+        email: row.try_get("email")?,
+        display_name: row.try_get("display_name")?,
+        preferred_lang: row.try_get("preferred_lang")?,
+        theme: row.try_get("theme")?,
+        roles: user.roles,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct PatchMeBody {
+    preferred_lang: Option<String>,
+    theme: Option<String>,
+}
+
+async fn patch_me(
+    State(state): State<AppState>,
+    RequireUser(user): RequireUser,
+    Json(body): Json<PatchMeBody>,
+) -> AppResult<Json<MeResponse>> {
+    if let Some(ref lang) = body.preferred_lang {
+        if !matches!(lang.as_str(), "de" | "en") {
+            return Err(AppError::Validation(
+                "preferred_lang must be 'de' or 'en'".into(),
+            ));
+        }
+    }
+    if let Some(ref theme) = body.theme {
+        if !matches!(theme.as_str(), "light" | "dark" | "system") {
+            return Err(AppError::Validation(
+                "theme must be 'light', 'dark', or 'system'".into(),
+            ));
+        }
+    }
+
+    let row = sqlx::query(
+        r#"
+        UPDATE users
+        SET preferred_lang = COALESCE($2, preferred_lang),
+            theme = COALESCE($3, theme)
+        WHERE id = $1
+        RETURNING email, display_name, preferred_lang, theme
+        "#,
+    )
+    .bind(user.id)
+    .bind(body.preferred_lang.as_deref())
+    .bind(body.theme.as_deref())
+    .fetch_one(&state.pool)
+    .await?;
+
+    Ok(Json(MeResponse {
+        id: user.id,
+        email: row.try_get("email")?,
+        display_name: row.try_get("display_name")?,
+        preferred_lang: row.try_get("preferred_lang")?,
+        theme: row.try_get("theme")?,
+        roles: user.roles,
+    }))
+}

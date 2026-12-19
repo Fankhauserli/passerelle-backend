@@ -1,0 +1,9 @@
+target
+.git
+.github
+.env
+.env.*
+data
+*.log
+README.md
+GLOSSARY.md

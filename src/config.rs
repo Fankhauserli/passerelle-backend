@@ -1,0 +1,212 @@
+use anyhow::{bail, Context, Result};
+use std::env;
+use std::path::PathBuf;
+
+pub const MIN_SYNC_TOKEN_LEN: usize = 32;
+pub const DEFAULT_PORT: u16 = 8080;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub db_conn_string: String,
+    pub port: u16,
+    pub oidc_issuer: String,
+    pub oidc_project_id: String,
+    pub oidc_client_id: String,
+    pub oidc_client_secret: String,
+    pub oidc_mobile_client_id: String,
+    pub oidc_redirect_url: String,
+    pub frontend_origin: String,
+    pub allowed_origins: Vec<String>,
+    pub cookie_secure: bool,
+    pub media_root: PathBuf,
+    pub session_secret: String,
+    pub sync_admin_token: String,
+    pub require_project_role: bool,
+    pub required_roles: Vec<String>,
+    pub session_ttl_days: i64,
+    pub oidc_state_ttl_minutes: i64,
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self> {
+        let db_conn_string = env::var("DB_CONN_STRING")
+            .or_else(|_| env::var("DATABASE_URL"))
+            .context("DB_CONN_STRING (or DATABASE_URL) must be set")?;
+
+        let port = env::var("PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(DEFAULT_PORT);
+
+        let oidc_issuer = env::var("OIDC_ISSUER")
+            .context("OIDC_ISSUER must be set")?
+            .trim_end_matches('/')
+            .to_string();
+        let oidc_project_id = env::var("OIDC_PROJECT_ID").context("OIDC_PROJECT_ID must be set")?;
+        let oidc_client_id = env::var("OIDC_CLIENT_ID").context("OIDC_CLIENT_ID must be set")?;
+        let oidc_client_secret =
+            env::var("OIDC_CLIENT_SECRET").context("OIDC_CLIENT_SECRET must be set")?;
+        let oidc_mobile_client_id =
+            env::var("OIDC_MOBILE_CLIENT_ID").unwrap_or_else(|_| oidc_client_id.clone());
+        let oidc_redirect_url =
+            env::var("OIDC_REDIRECT_URL").context("OIDC_REDIRECT_URL must be set")?;
+
+        let frontend_origin = env::var("FRONTEND_ORIGIN")
+            .or_else(|_| env::var("PASSERELLE_PUBLIC_ORIGIN"))
+            .context("FRONTEND_ORIGIN must be set")?
+            .trim_end_matches('/')
+            .to_string();
+
+        let mut allowed_origins = vec![frontend_origin.clone()];
+        if let Ok(extra) = env::var("ALLOWED_ORIGINS") {
+            for origin in extra.split(',') {
+                let trimmed = origin.trim().trim_end_matches('/');
+                if !trimmed.is_empty() && !allowed_origins.iter().any(|o| o == trimmed) {
+                    allowed_origins.push(trimmed.to_string());
+                }
+            }
+        }
+
+        let cookie_secure = parse_bool_env("COOKIE_SECURE", true);
+        let media_root =
+            PathBuf::from(env::var("MEDIA_ROOT").unwrap_or_else(|_| "/data/media".to_string()));
+        let session_secret = env::var("SESSION_SECRET").unwrap_or_default();
+        let sync_admin_token =
+            env::var("SYNC_ADMIN_TOKEN").context("SYNC_ADMIN_TOKEN must be set")?;
+
+        if sync_admin_token.len() < MIN_SYNC_TOKEN_LEN {
+            bail!(
+                "SYNC_ADMIN_TOKEN must be at least {} characters long",
+                MIN_SYNC_TOKEN_LEN
+            );
+        }
+
+        let require_project_role = parse_bool_env("REQUIRE_PROJECT_ROLE", true);
+        let required_roles = env::var("REQUIRED_PROJECT_ROLES")
+            .map(|s| {
+                s.split(',')
+                    .map(|r| r.trim().to_string())
+                    .filter(|r| !r.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|_| vec!["student".to_string(), "admin".to_string()]);
+
+        let session_ttl_days = env::var("SESSION_TTL_DAYS")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|v| *v > 0 && *v <= 90)
+            .unwrap_or(14);
+
+        let oidc_state_ttl_minutes = env::var("OIDC_STATE_TTL_MINUTES")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|v| *v > 0 && *v <= 15)
+            .unwrap_or(5);
+
+        Ok(Self {
+            db_conn_string,
+            port,
+            oidc_issuer,
+            oidc_project_id,
+            oidc_client_id,
+            oidc_client_secret,
+            oidc_mobile_client_id,
+            oidc_redirect_url,
+            frontend_origin,
+            allowed_origins,
+            cookie_secure,
+            media_root,
+            session_secret,
+            sync_admin_token,
+            require_project_role,
+            required_roles,
+            session_ttl_days,
+            oidc_state_ttl_minutes,
+        })
+    }
+
+    pub fn session_cookie_name(&self) -> &'static str {
+        if self.cookie_secure {
+            "__Host-passerelle_session"
+        } else {
+            "passerelle_session"
+        }
+    }
+
+    pub fn is_allowed_origin(&self, origin: &str) -> bool {
+        let normalized = origin.trim().trim_end_matches('/');
+        self.allowed_origins.iter().any(|o| o == normalized)
+    }
+
+    pub fn oidc_issuer_host(&self) -> Option<String> {
+        url::Url::parse(&self.oidc_issuer).ok().and_then(|u| {
+            u.host_str().map(|h| {
+                if let Some(p) = u.port() {
+                    format!("{}://{}:{}", u.scheme(), h, p)
+                } else {
+                    format!("{}://{}", u.scheme(), h)
+                }
+            })
+        })
+    }
+}
+
+fn parse_bool_env(key: &str, default: bool) -> bool {
+    match env::var(key) {
+        Ok(val) => match val.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => true,
+            "false" | "0" | "no" => false,
+            _ => default,
+        },
+        Err(_) => default,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config() -> Config {
+        Config {
+            db_conn_string: "postgres://localhost/test".into(),
+            port: 8080,
+            oidc_issuer: "https://auth.voyagera.ch".into(),
+            oidc_project_id: "proj-123".into(),
+            oidc_client_id: "web-client".into(),
+            oidc_client_secret: "secret".into(),
+            oidc_mobile_client_id: "mobile-client".into(),
+            oidc_redirect_url: "https://passerelle.voyagera.ch/auth/callback".into(),
+            frontend_origin: "https://passerelle.voyagera.ch".into(),
+            allowed_origins: vec![
+                "https://passerelle.voyagera.ch".into(),
+                "capacitor://localhost".into(),
+            ],
+            cookie_secure: true,
+            media_root: PathBuf::from("/data/media"),
+            session_secret: "s".repeat(64),
+            sync_admin_token: "t".repeat(64),
+            require_project_role: true,
+            required_roles: vec!["student".into(), "admin".into()],
+            session_ttl_days: 14,
+            oidc_state_ttl_minutes: 5,
+        }
+    }
+
+    #[test]
+    fn cookie_name_uses_host_prefix_when_secure() {
+        let mut cfg = test_config();
+        assert_eq!(cfg.session_cookie_name(), "__Host-passerelle_session");
+        cfg.cookie_secure = false;
+        assert_eq!(cfg.session_cookie_name(), "passerelle_session");
+    }
+
+    #[test]
+    fn origin_allowlist_checks_exact_match() {
+        let cfg = test_config();
+        assert!(cfg.is_allowed_origin("https://passerelle.voyagera.ch"));
+        assert!(cfg.is_allowed_origin("https://passerelle.voyagera.ch/"));
+        assert!(cfg.is_allowed_origin("capacitor://localhost"));
+        assert!(!cfg.is_allowed_origin("https://evil.example"));
+        assert!(!cfg.is_allowed_origin("https://passerelle.voyagera.ch.evil.example"));
+    }
+}
