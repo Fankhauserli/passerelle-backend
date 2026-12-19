@@ -1,5 +1,6 @@
 pub mod auth_routes;
 pub mod content_routes;
+pub mod gamification_routes;
 pub mod health_routes;
 pub mod media_routes;
 pub mod security;
@@ -59,6 +60,7 @@ pub fn build_router(state: AppState) -> Router {
     let api_router = Router::new()
         .merge(content_routes::router())
         .merge(study_routes::router())
+        .merge(gamification_routes::router())
         .merge(media_routes::router())
         .merge(auth_routes::api_router())
         .merge(health_routes::api_router())
