@@ -83,13 +83,26 @@ CREATE TABLE documents (
     embedded_media      TEXT[] NOT NULL DEFAULT '{}',
     include_in_search   BOOLEAN NOT NULL DEFAULT true,
     content_hash        TEXT NOT NULL,
-    search_vector       TSVECTOR GENERATED ALWAYS AS (
-        setweight(to_tsvector('german', coalesce(title, '')), 'A') ||
-        setweight(to_tsvector('german', coalesce(array_to_string(tags, ' '), '')), 'B') ||
-        setweight(to_tsvector('german', coalesce(plain_text, '')), 'C')
-    ) STORED,
+    search_vector       TSVECTOR,
     synced_at           TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE OR REPLACE FUNCTION documents_search_vector_trigger() RETURNS trigger AS $$
+BEGIN
+    NEW.search_vector :=
+        setweight(to_tsvector('german', coalesce(NEW.title, '')), 'A') ||
+        setweight(to_tsvector('german', coalesce(array_to_string(NEW.tags, ' '), '')), 'B') ||
+        setweight(to_tsvector('german', coalesce(NEW.plain_text, '')), 'C');
+    RETURN NEW;
+END
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_documents_search_vector
+    BEFORE INSERT OR UPDATE OF title, tags, plain_text
+    ON documents
+    FOR EACH ROW
+    EXECUTE FUNCTION documents_search_vector_trigger();
+
 CREATE INDEX idx_documents_type_subject ON documents(doc_type, subject_slug, chapter_number);
 CREATE INDEX idx_documents_search ON documents USING GIN(search_vector) WHERE include_in_search = true;
 CREATE INDEX idx_documents_tags ON documents USING GIN(tags);
