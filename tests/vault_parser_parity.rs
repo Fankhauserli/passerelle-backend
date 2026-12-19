@@ -83,6 +83,61 @@ fn parses_real_passerelle_vault_with_full_parity() {
         .as_array()
         .unwrap()
         .is_empty());
+    assert_eq!(bio1.structured_json["discipline"], "natural");
+    assert_eq!(
+        bio1.structured_json["display_title"],
+        "Zellbiologie und Biomembranen"
+    );
+
+    // Ensure ZERO empty sections across ALL 63 chapters and every discipline is populated
+    let mut seen_disciplines = std::collections::BTreeSet::new();
+    let mut total_blocks = 0usize;
+    let mut block_types = std::collections::BTreeSet::new();
+    for doc in parsed
+        .payload
+        .documents
+        .iter()
+        .filter(|d| d.doc_type == "chapter")
+    {
+        let disp = doc.structured_json["discipline"].as_str().unwrap_or("");
+        assert!(!disp.is_empty(), "missing discipline on {}", doc.slug);
+        seen_disciplines.insert(disp.to_string());
+        let sections = doc.structured_json["sections"].as_array().unwrap();
+        for sec in sections {
+            let blocks = sec["blocks"].as_array().unwrap();
+            assert!(
+                !blocks.is_empty(),
+                "empty section '{}' found in {}",
+                sec["heading"],
+                doc.slug
+            );
+            total_blocks += blocks.len();
+            for b in blocks {
+                if let Some(t) = b["type"].as_str() {
+                    block_types.insert(t.to_string());
+                }
+            }
+        }
+    }
+    assert_eq!(seen_disciplines.len(), 4, "expected all 4 disciplines");
+    assert!(
+        total_blocks > 1000,
+        "expected rich blocks, got {total_blocks}"
+    );
+    assert!(
+        block_types.contains("formula_plaque"),
+        "missing formula_plaque"
+    );
+    assert!(
+        block_types.contains("comparison_table"),
+        "missing comparison_table"
+    );
+    assert!(block_types.contains("exam_trap"), "missing exam_trap");
+    assert!(
+        block_types.contains("worked_example"),
+        "missing worked_example"
+    );
+    assert!(block_types.contains("mermaid"), "missing mermaid");
 
     // Ensure NotebookLM bundles are excluded from default search
     let bundles_searchable = parsed

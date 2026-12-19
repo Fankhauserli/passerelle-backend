@@ -1,9 +1,11 @@
 use metrics_exporter_prometheus::PrometheusBuilder;
 use passerelle_backend::auth::OidcService;
+use passerelle_backend::cache::ValkeyCache;
 use passerelle_backend::config::Config;
 use passerelle_backend::db::{connect_pool, prune_expired_auth_rows, run_migrations};
 use passerelle_backend::http::health_routes::metrics_router;
 use passerelle_backend::http::security::RateLimiter;
+use passerelle_backend::media::{LocalMediaStore, MediaStore, S3Config, S3MediaStore};
 use passerelle_backend::search::opensearch::{OpenSearchClient, OpenSearchConfig};
 use passerelle_backend::{build_app, AppState};
 use std::net::SocketAddr;
@@ -26,9 +28,43 @@ async fn main() -> anyhow::Result<()> {
     let pool = connect_pool(&config.db_conn_string).await?;
     run_migrations(&pool).await?;
 
-    // Ensure media root subdirectories exist when writable
-    let _ = tokio::fs::create_dir_all(config.media_root.join("audio")).await;
-    let _ = tokio::fs::create_dir_all(config.media_root.join("diagrams")).await;
+    // Ensure local media root subdirectories exist when running without S3
+    if config.s3_endpoint.is_none() {
+        let _ = tokio::fs::create_dir_all(config.media_root.join("audio")).await;
+        let _ = tokio::fs::create_dir_all(config.media_root.join("diagrams")).await;
+    }
+
+    let media_store: Arc<dyn MediaStore> = match (
+        config.s3_endpoint.as_ref(),
+        config.s3_bucket.as_ref(),
+        config.s3_access_key_id.as_ref(),
+        config.s3_secret_access_key.as_ref(),
+    ) {
+        (Some(endpoint), Some(bucket), Some(ak), Some(sk)) => {
+            let s3 = S3MediaStore::new(S3Config {
+                endpoint: endpoint.clone(),
+                bucket: bucket.clone(),
+                region: config.s3_region.clone(),
+                access_key_id: ak.clone(),
+                secret_access_key: sk.clone(),
+                force_path_style: config.s3_force_path_style,
+            })?;
+            tracing::info!(%endpoint, %bucket, "SeaweedFS S3 MediaStore enabled");
+            Arc::new(s3)
+        }
+        _ => {
+            tracing::info!(root = %config.media_root.display(), "using local filesystem MediaStore");
+            Arc::new(LocalMediaStore::new(config.media_root.clone()))
+        }
+    };
+
+    let cache = ValkeyCache::connect_optional(
+        config.valkey_url.as_deref(),
+        config.valkey_addrs.as_deref(),
+        config.valkey_password.as_deref(),
+    )
+    .await
+    .map(Arc::new);
 
     let metrics_handle = PrometheusBuilder::new()
         .install_recorder()
@@ -62,6 +98,8 @@ async fn main() -> anyhow::Result<()> {
         pool: pool.clone(),
         oidc,
         opensearch,
+        media_store,
+        cache,
         rate_limiter: RateLimiter::new(),
         metrics_handle,
     };

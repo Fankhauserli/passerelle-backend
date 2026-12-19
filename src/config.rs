@@ -32,6 +32,15 @@ pub struct Config {
     pub opensearch_username: Option<String>,
     pub opensearch_password: Option<String>,
     pub opensearch_ca_cert: Option<String>,
+    pub s3_endpoint: Option<String>,
+    pub s3_bucket: Option<String>,
+    pub s3_region: String,
+    pub s3_access_key_id: Option<String>,
+    pub s3_secret_access_key: Option<String>,
+    pub s3_force_path_style: bool,
+    pub valkey_url: Option<String>,
+    pub valkey_addrs: Option<String>,
+    pub valkey_password: Option<String>,
 }
 
 impl Config {
@@ -140,6 +149,37 @@ impl Config {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
 
+        let s3_endpoint = env::var("S3_ENDPOINT")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let s3_bucket = env::var("S3_BUCKET")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let s3_region = env::var("S3_REGION")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "us-east-1".to_string());
+        let s3_access_key_id = env::var("S3_ACCESS_KEY_ID")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let s3_secret_access_key = env::var("S3_SECRET_ACCESS_KEY")
+            .ok()
+            .filter(|v| !v.is_empty());
+        let s3_force_path_style = parse_bool_env("S3_FORCE_PATH_STYLE", true);
+
+        let valkey_url = env::var("VALKEY_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let valkey_addrs = env::var("VALKEY_ADDRS")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let valkey_password = env::var("VALKEY_PASSWORD").ok().filter(|v| !v.is_empty());
+
         Ok(Self {
             db_conn_string,
             port,
@@ -165,6 +205,15 @@ impl Config {
             opensearch_username,
             opensearch_password,
             opensearch_ca_cert,
+            s3_endpoint,
+            s3_bucket,
+            s3_region,
+            s3_access_key_id,
+            s3_secret_access_key,
+            s3_force_path_style,
+            valkey_url,
+            valkey_addrs,
+            valkey_password,
         })
     }
 
@@ -238,6 +287,15 @@ mod tests {
             opensearch_username: None,
             opensearch_password: None,
             opensearch_ca_cert: None,
+            s3_endpoint: None,
+            s3_bucket: None,
+            s3_region: "us-east-1".into(),
+            s3_access_key_id: None,
+            s3_secret_access_key: None,
+            s3_force_path_style: true,
+            valkey_url: None,
+            valkey_addrs: None,
+            valkey_password: None,
         }
     }
 

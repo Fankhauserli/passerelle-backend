@@ -551,33 +551,222 @@ async fn fetch_document_payload(
     slug: &str,
     allowed_types: Option<&[&str]>,
 ) -> AppResult<Json<Value>> {
-    let doc = sqlx::query(
-        r#"
-        SELECT slug, doc_type, subject_slug, chapter_number, title, bm_gap,
-               estimated_hours::float8 AS estimated_hours, tags, aliases,
-               frontmatter_json, body_markdown, toc_json, outgoing_links, embedded_media,
-               structured_json
-        FROM documents
-        WHERE slug = $1
-        "#,
-    )
-    .bind(slug)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| AppError::NotFound("document not found".into()))?;
+    let cache_key = format!("curriculum:doc:{slug}");
+    let cached_shared: Option<Value> = match state.cache.as_ref() {
+        Some(cache) => cache.get_json(&cache_key).await,
+        None => None,
+    };
 
-    let doc_type: String = doc.get("doc_type");
+    let shared = if let Some(s) = cached_shared {
+        s
+    } else {
+        let doc = sqlx::query(
+            r#"
+            SELECT slug, doc_type, subject_slug, chapter_number, title, bm_gap,
+                   estimated_hours::float8 AS estimated_hours, tags, aliases,
+                   frontmatter_json, body_markdown, toc_json, outgoing_links, embedded_media,
+                   structured_json
+            FROM documents
+            WHERE slug = $1
+            "#,
+        )
+        .bind(slug)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound("document not found".into()))?;
+
+        let doc_type: String = doc.get("doc_type");
+        let subject_slug: Option<String> = doc.get("subject_slug");
+        let chapter_number: Option<i16> = doc.get("chapter_number");
+        let raw_title: String = doc.get("title");
+        let display_title =
+            crate::content::structured::clean_document_title(slug, &raw_title, &doc_type);
+        let discipline =
+            crate::content::structured::discipline_for_subject(subject_slug.as_deref());
+        let outgoing_slugs: Vec<String> = doc.get("outgoing_links");
+        let embedded_media: Vec<String> = doc.get("embedded_media");
+
+        let media_refs: Vec<Value> = if embedded_media.is_empty() {
+            vec![]
+        } else {
+            sqlx::query(
+                "SELECT filename, media_type, category, duration_seconds, width_px, height_px FROM media_assets WHERE filename = ANY($1)",
+            )
+            .bind(&embedded_media)
+            .fetch_all(&state.pool)
+            .await?
+            .into_iter()
+            .map(|r| {
+                let fname: String = r.get("filename");
+                let mtype: String = r.get("media_type");
+                let url = if mtype == "audio" {
+                    format!("/api/media/audio/{fname}")
+                } else {
+                    format!("/api/media/diagrams/{fname}")
+                };
+                json!({
+                    "filename": fname,
+                    "media_type": mtype,
+                    "category": r.get::<Option<String>, _>("category"),
+                    "duration_seconds": r.get::<Option<i32>, _>("duration_seconds"),
+                    "width_px": r.get::<Option<i32>, _>("width_px"),
+                    "height_px": r.get::<Option<i32>, _>("height_px"),
+                    "url": url,
+                })
+            })
+            .collect()
+        };
+
+        let outgoing_links: Vec<Value> = if outgoing_slugs.is_empty() {
+            vec![]
+        } else {
+            sqlx::query(
+                "SELECT slug, title, doc_type FROM documents WHERE slug = ANY($1) ORDER BY title ASC",
+            )
+            .bind(&outgoing_slugs)
+            .fetch_all(&state.pool)
+            .await?
+            .into_iter()
+            .map(|r| {
+                let s: String = r.get("slug");
+                let t: String = r.get("title");
+                let dt: String = r.get("doc_type");
+                json!({
+                    "slug": s,
+                    "title": crate::content::structured::clean_document_title(&s, &t, &dt),
+                    "doc_type": dt,
+                })
+            })
+            .collect()
+        };
+
+        let backlinks: Vec<Value> = sqlx::query(
+            r#"
+            SELECT slug, title, doc_type
+            FROM documents
+            WHERE $1 = ANY(outgoing_links) AND include_in_search = true
+            ORDER BY title ASC
+            "#,
+        )
+        .bind(slug)
+        .fetch_all(&state.pool)
+        .await?
+        .into_iter()
+        .map(|r| {
+            let s: String = r.get("slug");
+            let t: String = r.get("title");
+            let dt: String = r.get("doc_type");
+            json!({
+                "slug": s,
+                "title": crate::content::structured::clean_document_title(&s, &t, &dt),
+                "doc_type": dt,
+            })
+        })
+        .collect();
+
+        let related_podcasts: Vec<Value> = sqlx::query(
+            r#"
+            SELECT slug, episode_code, title, audio_filename, duration_seconds
+            FROM podcast_episodes
+            WHERE $1 = ANY(covered_chapters)
+            ORDER BY episode_code ASC
+            "#,
+        )
+        .bind(slug)
+        .fetch_all(&state.pool)
+        .await?
+        .into_iter()
+        .map(|r| {
+            let af: String = r.get("audio_filename");
+            let raw_pt: String = r.get("title");
+            json!({
+                "slug": r.get::<String, _>("slug"),
+                "episode_code": r.get::<String, _>("episode_code"),
+                "title": crate::content::structured::clean_podcast_title(&raw_pt),
+                "audio_url": format!("/api/media/audio/{af}"),
+                "duration_seconds": r.get::<Option<i32>, _>("duration_seconds"),
+            })
+        })
+        .collect();
+
+        let (prev_chapter, next_chapter) = if doc_type == "chapter" {
+            if let (Some(ref subj), Some(num)) = (&subject_slug, chapter_number) {
+                let prev = sqlx::query(
+                    "SELECT slug, title FROM documents WHERE doc_type = 'chapter' AND subject_slug = $1 AND chapter_number < $2 ORDER BY chapter_number DESC LIMIT 1",
+                )
+                .bind(subj)
+                .bind(num)
+                .fetch_optional(&state.pool)
+                .await?
+                .map(|r| {
+                    let s: String = r.get("slug");
+                    let t: String = r.get("title");
+                    json!({ "slug": s, "title": crate::content::structured::clean_document_title(&s, &t, "chapter") })
+                });
+                let next = sqlx::query(
+                    "SELECT slug, title FROM documents WHERE doc_type = 'chapter' AND subject_slug = $1 AND chapter_number > $2 ORDER BY chapter_number ASC LIMIT 1",
+                )
+                .bind(subj)
+                .bind(num)
+                .fetch_optional(&state.pool)
+                .await?
+                .map(|r| {
+                    let s: String = r.get("slug");
+                    let t: String = r.get("title");
+                    json!({ "slug": s, "title": crate::content::structured::clean_document_title(&s, &t, "chapter") })
+                });
+                (prev, next)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+        let val = json!({
+            "slug": doc.get::<String, _>("slug"),
+            "doc_type": doc_type,
+            "subject_slug": subject_slug,
+            "chapter_number": chapter_number,
+            "title": raw_title,
+            "display_title": display_title,
+            "discipline": discipline,
+            "bm_gap": doc.get::<Option<String>, _>("bm_gap"),
+            "estimated_hours": doc.get::<Option<f64>, _>("estimated_hours"),
+            "tags": doc.get::<Vec<String>, _>("tags"),
+            "aliases": doc.get::<Vec<String>, _>("aliases"),
+            "frontmatter": doc.get::<Value, _>("frontmatter_json"),
+            "body_markdown": doc.get::<String, _>("body_markdown"),
+            "structured": doc.get::<Value, _>("structured_json"),
+            "toc": doc.get::<Value, _>("toc_json"),
+            "media_refs": media_refs,
+            "outgoing_links": outgoing_links,
+            "backlinks": backlinks,
+            "related_podcasts": related_podcasts,
+            "prev_chapter": prev_chapter,
+            "next_chapter": next_chapter,
+        });
+
+        if let Some(cache) = state.cache.as_ref() {
+            cache
+                .set_json(
+                    &cache_key,
+                    &val,
+                    crate::cache::valkey::DEFAULT_CACHE_TTL_SECS,
+                )
+                .await;
+        }
+        val
+    };
+
+    let doc_type = shared.get("doc_type").and_then(Value::as_str).unwrap_or("");
     if let Some(allowed) = allowed_types {
-        if !allowed.iter().any(|a| *a == doc_type) {
+        if !allowed.contains(&doc_type) {
             return Err(AppError::NotFound("document not found".into()));
         }
     }
 
-    let subject_slug: Option<String> = doc.get("subject_slug");
-    let chapter_number: Option<i16> = doc.get("chapter_number");
-    let outgoing_slugs: Vec<String> = doc.get("outgoing_links");
-    let embedded_media: Vec<String> = doc.get("embedded_media");
-
+    // Personal user-scoped data ALWAYS fetched fresh from PostgreSQL (never shared cache!)
     let obj_rows = sqlx::query(
         r#"
         SELECT o.id, o.stable_key, o.section_heading, o.text, o.sort_order,
@@ -605,102 +794,6 @@ async fn fetch_document_payload(
             })
         })
         .collect();
-
-    let media_refs = if embedded_media.is_empty() {
-        vec![]
-    } else {
-        sqlx::query(
-            "SELECT filename, media_type, category, duration_seconds, width_px, height_px FROM media_assets WHERE filename = ANY($1)",
-        )
-        .bind(&embedded_media)
-        .fetch_all(&state.pool)
-        .await?
-        .into_iter()
-        .map(|r| {
-            let fname: String = r.get("filename");
-            let mtype: String = r.get("media_type");
-            let url = if mtype == "audio" {
-                format!("/api/media/audio/{fname}")
-            } else {
-                format!("/api/media/diagrams/{fname}")
-            };
-            json!({
-                "filename": fname,
-                "media_type": mtype,
-                "category": r.get::<Option<String>, _>("category"),
-                "duration_seconds": r.get::<Option<i32>, _>("duration_seconds"),
-                "width_px": r.get::<Option<i32>, _>("width_px"),
-                "height_px": r.get::<Option<i32>, _>("height_px"),
-                "url": url,
-            })
-        })
-        .collect()
-    };
-
-    let outgoing_links = if outgoing_slugs.is_empty() {
-        vec![]
-    } else {
-        sqlx::query(
-            "SELECT slug, title, doc_type FROM documents WHERE slug = ANY($1) ORDER BY title ASC",
-        )
-        .bind(&outgoing_slugs)
-        .fetch_all(&state.pool)
-        .await?
-        .into_iter()
-        .map(|r| {
-            json!({
-                "slug": r.get::<String, _>("slug"),
-                "title": r.get::<String, _>("title"),
-                "doc_type": r.get::<String, _>("doc_type"),
-            })
-        })
-        .collect()
-    };
-
-    let backlinks: Vec<Value> = sqlx::query(
-        r#"
-        SELECT slug, title, doc_type
-        FROM documents
-        WHERE $1 = ANY(outgoing_links) AND include_in_search = true
-        ORDER BY title ASC
-        "#,
-    )
-    .bind(slug)
-    .fetch_all(&state.pool)
-    .await?
-    .into_iter()
-    .map(|r| {
-        json!({
-            "slug": r.get::<String, _>("slug"),
-            "title": r.get::<String, _>("title"),
-            "doc_type": r.get::<String, _>("doc_type"),
-        })
-    })
-    .collect();
-
-    let related_podcasts: Vec<Value> = sqlx::query(
-        r#"
-        SELECT slug, episode_code, title, audio_filename, duration_seconds
-        FROM podcast_episodes
-        WHERE $1 = ANY(covered_chapters)
-        ORDER BY episode_code ASC
-        "#,
-    )
-    .bind(slug)
-    .fetch_all(&state.pool)
-    .await?
-    .into_iter()
-    .map(|r| {
-        let af: String = r.get("audio_filename");
-        json!({
-            "slug": r.get::<String, _>("slug"),
-            "episode_code": r.get::<String, _>("episode_code"),
-            "title": r.get::<String, _>("title"),
-            "audio_url": format!("/api/media/audio/{af}"),
-            "duration_seconds": r.get::<Option<i32>, _>("duration_seconds"),
-        })
-    })
-    .collect();
 
     let progress = sqlx::query(
         "SELECT status, scroll_pct::float8 AS scroll_pct, last_opened_at, completed_at FROM user_document_progress WHERE user_id = $1 AND document_slug = $2",
@@ -734,56 +827,13 @@ async fn fetch_document_payload(
     })
     .unwrap_or_else(|| json!({ "body_markdown": "", "updated_at": null }));
 
-    let (prev_chapter, next_chapter) = if doc_type == "chapter" {
-        if let (Some(ref subj), Some(num)) = (&subject_slug, chapter_number) {
-            let prev = sqlx::query(
-                "SELECT slug, title FROM documents WHERE doc_type = 'chapter' AND subject_slug = $1 AND chapter_number < $2 ORDER BY chapter_number DESC LIMIT 1",
-            )
-            .bind(subj)
-            .bind(num)
-            .fetch_optional(&state.pool)
-            .await?
-            .map(|r| json!({ "slug": r.get::<String, _>("slug"), "title": r.get::<String, _>("title") }));
-            let next = sqlx::query(
-                "SELECT slug, title FROM documents WHERE doc_type = 'chapter' AND subject_slug = $1 AND chapter_number > $2 ORDER BY chapter_number ASC LIMIT 1",
-            )
-            .bind(subj)
-            .bind(num)
-            .fetch_optional(&state.pool)
-            .await?
-            .map(|r| json!({ "slug": r.get::<String, _>("slug"), "title": r.get::<String, _>("title") }));
-            (prev, next)
-        } else {
-            (None, None)
-        }
-    } else {
-        (None, None)
-    };
-
-    Ok(Json(json!({
-        "slug": doc.get::<String, _>("slug"),
-        "doc_type": doc_type,
-        "subject_slug": subject_slug,
-        "chapter_number": chapter_number,
-        "title": doc.get::<String, _>("title"),
-        "bm_gap": doc.get::<Option<String>, _>("bm_gap"),
-        "estimated_hours": doc.get::<Option<f64>, _>("estimated_hours"),
-        "tags": doc.get::<Vec<String>, _>("tags"),
-        "aliases": doc.get::<Vec<String>, _>("aliases"),
-        "frontmatter": doc.get::<Value, _>("frontmatter_json"),
-        "body_markdown": doc.get::<String, _>("body_markdown"),
-        "structured": doc.get::<Value, _>("structured_json"),
-        "toc": doc.get::<Value, _>("toc_json"),
-        "objectives": objectives,
-        "media_refs": media_refs,
-        "outgoing_links": outgoing_links,
-        "backlinks": backlinks,
-        "related_podcasts": related_podcasts,
-        "progress": progress,
-        "note": note,
-        "prev_chapter": prev_chapter,
-        "next_chapter": next_chapter,
-    })))
+    let mut out = shared;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("objectives".into(), Value::Array(objectives));
+        obj.insert("progress".into(), progress);
+        obj.insert("note".into(), note);
+    }
+    Ok(Json(out))
 }
 
 async fn get_schedule(

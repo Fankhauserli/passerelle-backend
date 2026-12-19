@@ -278,7 +278,16 @@ pub async fn rate_limit_middleware(
     };
 
     let key = format!("{bucket_prefix}:{client_key}");
-    if let Err(retry_after) = state.rate_limiter.check(&key, limit).await {
+    // Use Valkey atomic distributed rate limiting when connected; fallback cleanly to in-memory
+    let rl_res = if let Some(cache) = state.cache.as_ref() {
+        match cache.check_rate_limit(&key, limit).await {
+            Some(res) => res,
+            None => state.rate_limiter.check(&key, limit).await,
+        }
+    } else {
+        state.rate_limiter.check(&key, limit).await
+    };
+    if let Err(retry_after) = rl_res {
         return Err(AppError::RateLimited(retry_after));
     }
 
@@ -364,6 +373,15 @@ mod tests {
             opensearch_username: None,
             opensearch_password: None,
             opensearch_ca_cert: None,
+            s3_endpoint: None,
+            s3_bucket: None,
+            s3_region: "us-east-1".into(),
+            s3_access_key_id: None,
+            s3_secret_access_key: None,
+            s3_force_path_style: true,
+            valkey_url: None,
+            valkey_addrs: None,
+            valkey_password: None,
         }
     }
 

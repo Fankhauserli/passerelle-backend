@@ -1,5 +1,5 @@
 use crate::auth::RequireAdminSync;
-use crate::content::sync::{get_sync_status, store_media_upload, upsert_content_batch};
+use crate::content::sync::{get_sync_status, store_media_via_store, upsert_content_batch};
 use crate::content::SyncContentPayload;
 use crate::error::{AppError, AppResult};
 use crate::media::validate_media_filename;
@@ -25,7 +25,6 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/media/{kind}/{filename}",
-            // Disable Axum's global extractor limit here and enforce strict per-kind limit before buffering!
             put(sync_media).layer(DefaultBodyLimit::disable()),
         )
 }
@@ -44,6 +43,15 @@ async fn sync_content(
     Json(payload): Json<SyncContentPayload>,
 ) -> AppResult<impl IntoResponse> {
     let result = upsert_content_batch(&state.pool, &payload).await?;
+
+    // Invalidate shared Valkey curriculum cache after content sync
+    let mut cache_invalidated: Option<usize> = None;
+    if let Some(cache) = state.cache.as_ref() {
+        let deleted = cache.invalidate_curriculum().await;
+        tracing::info!(deleted, "Valkey curriculum cache invalidated");
+        cache_invalidated = Some(deleted);
+    }
+
     let mut opensearch_indexed: Option<usize> = None;
     if let Some(os) = state.opensearch.as_ref() {
         match os.bulk_index_curriculum(&payload).await {
@@ -56,12 +64,15 @@ async fn sync_content(
             }
         }
     }
+
     Ok(Json(json!({
         "sync_log_id": result.sync_log_id,
         "upserted": result.upserted,
         "unchanged": result.unchanged,
         "deleted": result.deleted,
         "opensearch_indexed": opensearch_indexed,
+        "cache_invalidated": cache_invalidated,
+        "media_backend": state.media_store.backend_name(),
     })))
 }
 
@@ -128,14 +139,14 @@ async fn sync_media(
         }
     }
 
-    // 5. Buffer body strictly bounded by the per-kind limit (`16 MiB` diagrams, `64 MiB` audio).
+    // 5. Buffer body strictly bounded by per-kind limit (`16 MiB` diagrams, `64 MiB` audio).
     let body = to_bytes(req.into_body(), max_bytes).await.map_err(|_| {
         AppError::PayloadTooLarge(format!("media file exceeds {max_bytes} bytes limit"))
     })?;
 
-    let sha256 = store_media_upload(
+    let sha256 = store_media_via_store(
         &state.pool,
-        &state.config.media_root,
+        state.media_store.as_ref(),
         &kind,
         &filename,
         &expected_sha,
@@ -151,6 +162,7 @@ async fn sync_media(
             "kind": kind,
             "sha256": sha256,
             "bytes": body.len(),
+            "backend": state.media_store.backend_name(),
         })),
     )
         .into_response())

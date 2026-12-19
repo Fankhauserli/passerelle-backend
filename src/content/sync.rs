@@ -614,3 +614,107 @@ pub async fn store_media_upload(
 
     Ok(actual_sha)
 }
+
+/// Upload media through the configured `MediaStore` (SeaweedFS S3 or local filesystem)
+/// after strict filename validation, per-kind size bounds, and constant-time SHA-256 verification.
+pub async fn store_media_via_store(
+    pool: &PgPool,
+    store: &dyn crate::media::MediaStore,
+    kind: &str,
+    filename: &str,
+    expected_sha256: &str,
+    bytes: &[u8],
+) -> AppResult<String> {
+    let mime = validate_media_filename(kind, filename)?;
+    let max_bytes = match kind {
+        "audio" => 64 * 1024 * 1024,
+        "diagrams" => 16 * 1024 * 1024,
+        _ => return Err(AppError::BadRequest("invalid media kind".into())),
+    };
+    if bytes.len() > max_bytes {
+        return Err(AppError::PayloadTooLarge(format!(
+            "media file exceeds {max_bytes} bytes limit"
+        )));
+    }
+
+    let norm_expected = expected_sha256
+        .trim()
+        .trim_matches('"')
+        .to_ascii_lowercase();
+    if norm_expected.len() != 64 || !norm_expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::Validation(
+            "X-Media-Sha256 header (64-char hex) is required".into(),
+        ));
+    }
+
+    let actual_sha = hex::encode(Sha256::digest(bytes));
+    let eq: bool = actual_sha.as_bytes().ct_eq(norm_expected.as_bytes()).into();
+    if !eq {
+        return Err(AppError::Validation(
+            "X-Media-Sha256 does not match uploaded body".into(),
+        ));
+    }
+
+    let storage_rel = format!("{kind}/{filename}");
+    store.put_object(&storage_rel, mime, bytes).await?;
+
+    let media_type = if kind == "audio" { "audio" } else { "image" };
+    let category = if kind == "audio" {
+        "podcast_mp3"
+    } else if filename.starts_with("Foto_") {
+        "foto"
+    } else {
+        "grafik"
+    };
+
+    let (width_px, height_px) = if kind == "diagrams" {
+        imagesize::blob_size(bytes)
+            .map(|d| (Some(d.width as i32), Some(d.height as i32)))
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+
+    let duration_secs = if kind == "audio" {
+        let mut cursor = std::io::Cursor::new(bytes);
+        mp3_duration::from_read(&mut cursor)
+            .ok()
+            .map(|d| d.as_secs_f64().round() as i32)
+    } else {
+        None
+    };
+
+    sqlx::query(
+        r#"
+        INSERT INTO media_assets (
+            filename, media_type, category, mime_type, byte_size, sha256_hex,
+            storage_rel_path, duration_seconds, width_px, height_px, synced_at
+        )
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,now())
+        ON CONFLICT (filename) DO UPDATE SET
+            media_type = EXCLUDED.media_type,
+            mime_type = EXCLUDED.mime_type,
+            byte_size = EXCLUDED.byte_size,
+            sha256_hex = EXCLUDED.sha256_hex,
+            storage_rel_path = EXCLUDED.storage_rel_path,
+            duration_seconds = COALESCE(EXCLUDED.duration_seconds, media_assets.duration_seconds),
+            width_px = COALESCE(EXCLUDED.width_px, media_assets.width_px),
+            height_px = COALESCE(EXCLUDED.height_px, media_assets.height_px),
+            synced_at = now()
+        "#,
+    )
+    .bind(filename)
+    .bind(media_type)
+    .bind(category)
+    .bind(mime)
+    .bind(bytes.len() as i64)
+    .bind(&actual_sha)
+    .bind(&storage_rel)
+    .bind(duration_secs)
+    .bind(width_px)
+    .bind(height_px)
+    .execute(pool)
+    .await?;
+
+    Ok(actual_sha)
+}

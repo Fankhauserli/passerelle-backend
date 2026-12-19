@@ -1161,8 +1161,9 @@ pub fn parse_vault(vault_root: &Path) -> Result<ParsedVault> {
         if doc.doc_type != "bundle" && doc.doc_type != "template" {
             let doc_objs = obj_by_doc.get(&doc.slug).map(Vec::as_slice).unwrap_or(&[]);
             let doc_fcs = fc_by_doc.get(&doc.slug).map(Vec::as_slice).unwrap_or(&[]);
-            let structured = crate::content::structured::build_structured_content(
+            let structured = crate::content::structured::build_structured_content_with_title(
                 &doc.slug,
+                &doc.title,
                 doc.subject_slug.as_deref(),
                 doc.chapter_number,
                 &doc.body_markdown,

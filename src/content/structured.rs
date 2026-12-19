@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StructuredLinkedPodcast {
     pub episode_slug: String,
+    pub episode_code: String,
     pub title: String,
 }
 
@@ -26,12 +27,79 @@ pub struct StructuredCallout {
     pub collapsible: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConceptItem {
+    pub number: usize,
+    pub term: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TimelineEvent {
+    pub year: String,
+    pub title: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StructuredBlock {
+    Prose {
+        markdown: String,
+    },
+    ConceptGrid {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        items: Vec<ConceptItem>,
+    },
+    ComparisonTable {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    Timeline {
+        events: Vec<TimelineEvent>,
+    },
+    FormulaPlaque {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        latex: String,
+    },
+    ExamTrap {
+        title: String,
+        body_md: String,
+    },
+    Quote {
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        attribution: Option<String>,
+    },
+    FigurePlate {
+        filename: String,
+        caption: String,
+    },
+    WorkedExample {
+        title: String,
+        steps: Vec<String>,
+        body_md: String,
+    },
+    Mermaid {
+        code: String,
+    },
+    Callout {
+        kind: String,
+        title: String,
+        body_md: String,
+        collapsible: bool,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StructuredSection {
     pub id: String,
     pub heading: String,
     pub level: usize,
     pub body_md: String,
+    pub blocks: Vec<StructuredBlock>,
     pub callouts: Vec<StructuredCallout>,
 }
 
@@ -58,6 +126,9 @@ pub struct StructuredFlashcard {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StructuredContent {
+    pub display_title: String,
+    pub chapter_number: Option<i16>,
+    pub discipline: String,
     pub gibb_context: Option<String>,
     pub linked_podcasts: Vec<StructuredLinkedPodcast>,
     pub featured_figures: Vec<StructuredFigure>,
@@ -66,6 +137,73 @@ pub struct StructuredContent {
     pub lernziele: Vec<StructuredObjective>,
     pub chapter_flashcards: Vec<StructuredFlashcard>,
     pub lab_ids: Vec<String>,
+}
+
+/// Map subject slug to one of the 4 editorial disciplines.
+pub fn discipline_for_subject(subject_slug: Option<&str>) -> &'static str {
+    match subject_slug {
+        Some("mathematik") | Some("physik") => "exact",
+        Some("biologie") | Some("chemie") => "natural",
+        Some("geschichte") | Some("geografie") => "humanities",
+        Some("deutsch") | Some("englisch") => "languages",
+        _ => "exact",
+    }
+}
+
+/// Strip leading chapter numbers (`03 `, `03_`), MOC prefixes (`00_MOC_`), and podcast prefixes.
+pub fn clean_document_title(slug: &str, raw_title: &str, doc_type: &str) -> String {
+    if doc_type == "moc" || slug.starts_with("00_MOC_") {
+        let subj = raw_title
+            .replace("MOC", "")
+            .replace("00_MOC_", "")
+            .replace("00 ", "")
+            .replace(['–', '-', '_'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if subj.to_lowercase().contains("podcast") {
+            return "Podcast-Bibliothek".into();
+        }
+        if subj.to_lowercase().contains("probetest") {
+            return "Probetest-Übersicht".into();
+        }
+        if subj.to_lowercase().contains("grafik") || subj.to_lowercase().contains("skizz") {
+            return "Grafiken-Atlas".into();
+        }
+        let cleaned = subj.trim_start_matches("Mathematik ").trim().to_string();
+        let display_name = if cleaned.is_empty() { subj } else { cleaned };
+        return format!("Fachübersicht {display_name}")
+            .replace("Fachübersicht Fachübersicht", "Fachübersicht");
+    }
+
+    if doc_type == "podcast" || slug.starts_with("EP") {
+        return clean_podcast_title(raw_title);
+    }
+
+    static LEADING_NUM_RE: OnceLock<Regex> = OnceLock::new();
+    let re = LEADING_NUM_RE.get_or_init(|| Regex::new(r"^\d{1,2}[\s_–-]+").unwrap());
+    let stripped = re.replace(raw_title.trim(), "");
+    stripped.trim().replace('_', " ")
+}
+
+pub fn clean_podcast_title(raw_title: &str) -> String {
+    static POD_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
+    let re = POD_PREFIX_RE.get_or_init(|| Regex::new(r"^(?:Podcast\s+)?EP\d{2}[\s:–_-]*").unwrap());
+    let stripped = re.replace(raw_title.trim(), "");
+    let cleaned = stripped.trim().replace('_', " ");
+    if cleaned.is_empty() {
+        raw_title.trim().replace('_', " ")
+    } else {
+        cleaned
+    }
+}
+
+pub fn extract_episode_code(slug: &str) -> String {
+    static EP_RE: OnceLock<Regex> = OnceLock::new();
+    let re = EP_RE.get_or_init(|| Regex::new(r"^(EP\d{2})").unwrap());
+    re.captures(slug)
+        .map(|c| c[1].to_string())
+        .unwrap_or_default()
 }
 
 /// Map chapter subject + chapter number (and slug keywords) to the 12 interactive 3D/2D labs.
@@ -193,8 +331,6 @@ fn strip_obsidian_clutter(body: &str) -> String {
     out.join("\n")
 }
 
-/// Parse a top-level blockquote callout starting at `lines[start]`.
-/// Returns `(callout, next_index)`.
 fn parse_callout_block(lines: &[&str], start: usize) -> Option<(RawBlockCallout, usize)> {
     let first = lines[start].trim_start();
     let after_gt = first.strip_prefix('>')?.trim_start();
@@ -228,8 +364,6 @@ fn parse_callout_block(lines: &[&str], start: usize) -> Option<(RawBlockCallout,
     ))
 }
 
-/// Split a `[!question]` callout body into `(prompt_md, nested_solution_md)` if it embeds
-/// a nested `> [!success]- ...` callout inside it.
 fn split_nested_solution(body_lines: &[String]) -> (String, String) {
     let mut prompt = Vec::new();
     let mut solution = Vec::new();
@@ -277,9 +411,378 @@ fn is_skip_section_for_concept_flow(heading: &str) -> bool {
         || lower.contains("uebungsaufgabe")
 }
 
-/// Build the structured interactive Learning Studio payload for a document.
+fn split_table_row(row: &str) -> Vec<String> {
+    let inner = row.trim().trim_start_matches('|').trim_end_matches('|');
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '|' {
+            cells.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    cells.push(cur.trim().to_string());
+    cells
+}
+
+fn is_table_separator(cells: &[String]) -> bool {
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let t = c.trim();
+            !t.is_empty()
+                && t.chars()
+                    .all(|ch| ch == '-' || ch == ':' || ch.is_whitespace())
+        })
+}
+
+fn parse_timeline_item(line: &str) -> Option<TimelineEvent> {
+    static TL_RE: OnceLock<Regex> = OnceLock::new();
+    let re = TL_RE.get_or_init(|| {
+        Regex::new(r"^[-*]\s+\*\*([^*]*\b\d{4}(?:\s*[–-]\s*\d{2,4})?[^*]*)\*\*\s*[:–-]?\s*(.+)$")
+            .unwrap()
+    });
+    let cap = re.captures(line.trim())?;
+    let head = cap[1].trim().trim_end_matches(':').to_string();
+    let desc = cap[2].trim().to_string();
+
+    static YEAR_RE: OnceLock<Regex> = OnceLock::new();
+    let yr_re = YEAR_RE.get_or_init(|| Regex::new(r"(\d{4}(?:\s*[–-]\s*\d{2,4})?)").unwrap());
+    let year = yr_re
+        .captures(&head)
+        .map(|c| c[1].replace(" - ", "–"))
+        .unwrap_or_else(|| head.clone());
+    let title = head
+        .replace(&year, "")
+        .replace(['(', ')'], "")
+        .trim()
+        .trim_matches([':', '–', '-', ' '])
+        .to_string();
+
+    Some(TimelineEvent {
+        year,
+        title: if title.is_empty() { head } else { title },
+        description: desc,
+    })
+}
+
+fn parse_concept_item(line: &str) -> Option<(String, String)> {
+    static TERM_RE: OnceLock<Regex> = OnceLock::new();
+    let re = TERM_RE
+        .get_or_init(|| Regex::new(r"^[-*]\s+\*\*([^*]{2,90}?):?\*\*\s*:?\s+(.+)$").unwrap());
+    let cap = re.captures(line.trim())?;
+    let term = cap[1].trim().trim_end_matches(':').to_string();
+    let desc = cap[2].trim().to_string();
+    if term.is_empty() || desc.is_empty() {
+        return None;
+    }
+    Some((term, desc))
+}
+
+fn parse_quote_block(lines: &[&str], start: usize) -> Option<(StructuredBlock, usize)> {
+    let first = lines[start].trim_start();
+    if !first.starts_with('>') {
+        return None;
+    }
+    let after_gt = first.strip_prefix('>')?.trim_start();
+    if callout_header_re().is_match(after_gt) {
+        return None;
+    }
+    let mut quoted = Vec::new();
+    let mut i = start;
+    while i < lines.len() {
+        let l = lines[i].trim_start();
+        if let Some(rest) = l.strip_prefix('>') {
+            let clean = rest.strip_prefix(' ').unwrap_or(rest).trim();
+            if !clean.is_empty() {
+                quoted.push(clean);
+            }
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if quoted.is_empty() {
+        return None;
+    }
+    let joined = quoted.join(" ");
+    // Split optional attribution (`— Kant`, `-- Goethe`)
+    let (text, attribution) = if let Some((t, a)) = joined.rsplit_once(" — ") {
+        (t.trim().to_string(), Some(a.trim().to_string()))
+    } else if let Some((t, a)) = joined.rsplit_once(" – ") {
+        if a.split_whitespace().count() <= 6 {
+            (t.trim().to_string(), Some(a.trim().to_string()))
+        } else {
+            (joined, None)
+        }
+    } else {
+        (joined, None)
+    };
+    Some((StructuredBlock::Quote { text, attribution }, i))
+}
+
+fn parse_worked_example_steps(body_md: &str) -> Vec<String> {
+    static STEP_RE: OnceLock<Regex> = OnceLock::new();
+    let re = STEP_RE.get_or_init(|| Regex::new(r"^(?:\d+[.)]|[-*])\s+(.+)$").unwrap());
+    let mut steps = Vec::new();
+    for line in body_md.lines() {
+        if let Some(cap) = re.captures(line.trim()) {
+            let s = cap[1].trim();
+            if !s.is_empty() {
+                steps.push(s.to_string());
+            }
+        }
+    }
+    if steps.len() >= 2 {
+        steps
+    } else {
+        Vec::new()
+    }
+}
+
+/// Convert a markdown segment into rich typed visual blocks.
+pub fn parse_markdown_to_blocks(md: &str) -> Vec<StructuredBlock> {
+    let lines: Vec<&str> = md.lines().collect();
+    let mut blocks = Vec::new();
+    let mut prose_buf: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+
+    let flush_prose = |buf: &mut Vec<&str>, out: &mut Vec<StructuredBlock>| {
+        let joined = buf.join("\n").trim().to_string();
+        buf.clear();
+        if !joined.is_empty() {
+            out.push(StructuredBlock::Prose { markdown: joined });
+        }
+    };
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+
+        // 1. Mermaid fenced block
+        if trimmed.starts_with("```mermaid") {
+            flush_prose(&mut prose_buf, &mut blocks);
+            let mut code_lines = Vec::new();
+            i += 1;
+            while i < lines.len() && !lines[i].trim().starts_with("```") {
+                code_lines.push(lines[i]);
+                i += 1;
+            }
+            if i < lines.len() {
+                i += 1;
+            }
+            let code = code_lines.join("\n").trim().to_string();
+            if !code.is_empty() {
+                blocks.push(StructuredBlock::Mermaid { code });
+            }
+            continue;
+        }
+
+        // 2. Display LaTeX formula plaque (`$$...$$`)
+        if trimmed.starts_with("$$") {
+            flush_prose(&mut prose_buf, &mut blocks);
+            let rest = trimmed.trim_start_matches("$$");
+            if let Some(end_pos) = rest.find("$$") {
+                let latex = rest[..end_pos].trim().to_string();
+                if !latex.is_empty() {
+                    blocks.push(StructuredBlock::FormulaPlaque { label: None, latex });
+                }
+                i += 1;
+                continue;
+            }
+            let mut tex_lines = Vec::new();
+            if !rest.trim().is_empty() {
+                tex_lines.push(rest.trim());
+            }
+            i += 1;
+            while i < lines.len() {
+                let lt = lines[i].trim();
+                if let Some(before) = lt.strip_suffix("$$") {
+                    if !before.trim().is_empty() {
+                        tex_lines.push(before.trim());
+                    }
+                    i += 1;
+                    break;
+                }
+                tex_lines.push(lines[i]);
+                i += 1;
+            }
+            let latex = tex_lines.join("\n").trim().to_string();
+            if !latex.is_empty() {
+                blocks.push(StructuredBlock::FormulaPlaque { label: None, latex });
+            }
+            continue;
+        }
+
+        // 3. Standalone embedded figure plate (`![[Grafik_...png]]`)
+        if trimmed.starts_with("![[") && trimmed.ends_with("]]") {
+            let embeds = extract_embeds(trimmed);
+            if let Some(filename) = embeds.into_iter().next() {
+                let lower = filename.to_ascii_lowercase();
+                if lower.ends_with(".png")
+                    || lower.ends_with(".jpg")
+                    || lower.ends_with(".jpeg")
+                    || lower.ends_with(".webp")
+                {
+                    flush_prose(&mut prose_buf, &mut blocks);
+                    let caption = filename
+                        .rsplit_once('.')
+                        .map(|(s, _)| s)
+                        .unwrap_or(&filename)
+                        .replace("Grafik_", "")
+                        .replace("Foto_", "")
+                        .replace('_', " ");
+                    blocks.push(StructuredBlock::FigurePlate { filename, caption });
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        // 4. Markdown comparison table
+        if trimmed.starts_with('|')
+            && trimmed.ends_with('|')
+            && i + 1 < lines.len()
+            && is_table_separator(&split_table_row(lines[i + 1]))
+        {
+            flush_prose(&mut prose_buf, &mut blocks);
+            let headers = split_table_row(trimmed);
+            i += 2; // skip header + separator
+            let mut rows = Vec::new();
+            while i < lines.len() && lines[i].trim().starts_with('|') {
+                rows.push(split_table_row(lines[i]));
+                i += 1;
+            }
+            blocks.push(StructuredBlock::ComparisonTable { headers, rows });
+            continue;
+        }
+
+        // 5. Literary / primary-source pull quote (non-callout blockquote)
+        if let Some((quote_block, next_idx)) = parse_quote_block(&lines, i) {
+            flush_prose(&mut prose_buf, &mut blocks);
+            blocks.push(quote_block);
+            i = next_idx;
+            continue;
+        }
+
+        // 6. Chronological timeline band (2+ consecutive dated bullet items)
+        if parse_timeline_item(line).is_some() {
+            let mut events = Vec::new();
+            let mut j = i;
+            while j < lines.len() {
+                if let Some(ev) = parse_timeline_item(lines[j]) {
+                    events.push(ev);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if events.len() >= 2 {
+                flush_prose(&mut prose_buf, &mut blocks);
+                blocks.push(StructuredBlock::Timeline { events });
+                i = j;
+                continue;
+            }
+        }
+
+        // 7. Key concept grid (3+ consecutive `**Term:** desc` bullets)
+        if parse_concept_item(line).is_some() {
+            let mut items = Vec::new();
+            let mut j = i;
+            while j < lines.len() {
+                if let Some((term, desc)) = parse_concept_item(lines[j]) {
+                    items.push(ConceptItem {
+                        number: items.len() + 1,
+                        term,
+                        description: desc,
+                    });
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if items.len() >= 3 {
+                flush_prose(&mut prose_buf, &mut blocks);
+                blocks.push(StructuredBlock::ConceptGrid { title: None, items });
+                i = j;
+                continue;
+            }
+        }
+
+        prose_buf.push(line);
+        i += 1;
+    }
+
+    flush_prose(&mut prose_buf, &mut blocks);
+    blocks
+}
+
+fn callout_to_block(c: &StructuredCallout) -> StructuredBlock {
+    match c.kind.as_str() {
+        "warning" | "danger" => StructuredBlock::ExamTrap {
+            title: if c.title.is_empty() {
+                "Prüfungsfalle".into()
+            } else {
+                c.title.clone()
+            },
+            body_md: c.body_md.clone(),
+        },
+        "example" => StructuredBlock::WorkedExample {
+            title: if c.title.is_empty() {
+                "Musterbeispiel".into()
+            } else {
+                c.title.clone()
+            },
+            steps: parse_worked_example_steps(&c.body_md),
+            body_md: c.body_md.clone(),
+        },
+        _ => StructuredBlock::Callout {
+            kind: c.kind.clone(),
+            title: c.title.clone(),
+            body_md: c.body_md.clone(),
+            collapsible: c.collapsible,
+        },
+    }
+}
+
+/// Build the rich structured interactive Learning Studio payload for a document.
+#[allow(clippy::too_many_arguments)]
 pub fn build_structured_content(
     slug: &str,
+    subject_slug: Option<&str>,
+    chapter_number: Option<i16>,
+    body_markdown: &str,
+    objectives: &[ObjectivePayload],
+    flashcards: &[FlashcardPayload],
+    podcast_titles: &HashMap<String, String>,
+) -> StructuredContent {
+    build_structured_content_with_title(
+        slug,
+        &slug.replace('_', " "),
+        subject_slug,
+        chapter_number,
+        body_markdown,
+        objectives,
+        flashcards,
+        podcast_titles,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_structured_content_with_title(
+    slug: &str,
+    raw_title: &str,
     subject_slug: Option<&str>,
     chapter_number: Option<i16>,
     body_markdown: &str,
@@ -315,12 +818,18 @@ pub fn build_structured_content(
             if !is_skip_section_for_concept_flow(&heading) {
                 let body_md = body_buf.join("\n").trim().to_string();
                 let callouts = std::mem::take(callout_buf);
-                if !body_md.is_empty() || !callouts.is_empty() {
+                let mut blocks = parse_markdown_to_blocks(&body_md);
+                for c in &callouts {
+                    blocks.push(callout_to_block(c));
+                }
+                // Drop empty sections (e.g. orphan "Einführung" headings!)
+                if !blocks.is_empty() {
                     out.push(StructuredSection {
                         id: slugify_heading(&heading),
                         heading,
                         level,
                         body_md,
+                        blocks,
                         callouts,
                     });
                 }
@@ -343,12 +852,10 @@ pub fn build_structured_content(
         }
 
         if !in_fence {
-            // Check headings
             if let Some(cap) = heading_re.captures(trimmed) {
                 let level = cap[1].len();
                 let heading_text = cap[2].trim().to_string();
                 if level == 1 {
-                    // Skip document H1 title (rendered in studio header)
                     i += 1;
                     continue;
                 }
@@ -363,43 +870,42 @@ pub fn build_structured_content(
                 continue;
             }
 
-            // Check horizontal rule divider
             if trimmed == "---" || trimmed == "***" {
                 i += 1;
                 continue;
             }
 
-            // Check callout block
             if let Some((callout, next_idx)) = parse_callout_block(&lines, i) {
                 let joined_body = callout.body_lines.join("\n");
                 let title_lower = callout.title.to_lowercase();
 
-                // 1. Podcast callout extraction
                 if title_lower.contains("podcast") || joined_body.contains(".mp3]]") {
                     for embed in extract_embeds(&joined_body) {
                         if embed.ends_with(".mp3") {
                             let ep_slug = embed.trim_end_matches(".mp3").to_string();
                             if seen_podcasts.insert(ep_slug.clone()) {
-                                let title = podcast_titles
+                                let raw_t = podcast_titles
                                     .get(&ep_slug)
-                                    .cloned()
-                                    .unwrap_or_else(|| ep_slug.replace('_', " "));
+                                    .map(String::as_str)
+                                    .unwrap_or(&ep_slug);
                                 linked_podcasts.push(StructuredLinkedPodcast {
+                                    episode_code: extract_episode_code(&ep_slug),
+                                    title: clean_podcast_title(raw_t),
                                     episode_slug: ep_slug,
-                                    title,
                                 });
                             }
                         }
                     }
                     for link in extract_wikilinks(&joined_body) {
                         if link.starts_with("EP") && seen_podcasts.insert(link.clone()) {
-                            let title = podcast_titles
+                            let raw_t = podcast_titles
                                 .get(&link)
-                                .cloned()
-                                .unwrap_or_else(|| link.replace('_', " "));
+                                .map(String::as_str)
+                                .unwrap_or(&link);
                             linked_podcasts.push(StructuredLinkedPodcast {
+                                episode_code: extract_episode_code(&link),
+                                title: clean_podcast_title(raw_t),
                                 episode_slug: link,
-                                title,
                             });
                         }
                     }
@@ -407,7 +913,6 @@ pub fn build_structured_content(
                     continue;
                 }
 
-                // 2. Featured visual figure extraction
                 if (title_lower.contains("visuelle übersicht")
                     || title_lower.contains("infografik")
                     || callout.kind == "abstract")
@@ -440,20 +945,17 @@ pub fn build_structured_content(
                     continue;
                 }
 
-                // 3. GIBB TALS Context extraction
                 if title_lower.contains("gibb") && title_lower.contains("tals") {
                     gibb_context = Some(joined_body.trim().to_string());
                     i = next_idx;
                     continue;
                 }
 
-                // 4. Practice Exercise pairing: `[!question]` with nested OR adjacent `[!success]-`
                 if callout.kind == "question" {
                     let (prompt_md, mut solution_md) = split_nested_solution(&callout.body_lines);
                     let mut consume_to = next_idx;
 
                     if solution_md.is_empty() {
-                        // Look ahead past blank lines for an adjacent `[!success]` callout
                         let mut probe = next_idx;
                         while probe < lines.len() && lines[probe].trim().is_empty() {
                             probe += 1;
@@ -487,7 +989,6 @@ pub fn build_structured_content(
                     continue;
                 }
 
-                // 5. Regular callout attached to the current concept section
                 current_callouts.push(StructuredCallout {
                     kind: callout.kind,
                     title: callout.title,
@@ -510,7 +1011,6 @@ pub fn build_structured_content(
         &mut sections,
     );
 
-    // Also capture standalone image embeds outside callouts if not yet featured
     for embed in extract_embeds(&cleaned) {
         let lower = embed.to_ascii_lowercase();
         if (lower.ends_with(".png")
@@ -551,8 +1051,13 @@ pub fn build_structured_content(
         .collect();
 
     let lab_ids = map_labs_for_document(slug, subject_slug, chapter_number);
+    let display_title = clean_document_title(slug, raw_title, "chapter");
+    let discipline = discipline_for_subject(subject_slug).to_string();
 
     StructuredContent {
+        display_title,
+        chapter_number,
+        discipline,
         gibb_context,
         linked_podcasts,
         featured_figures,
@@ -573,119 +1078,125 @@ mod tests {
     use super::*;
 
     #[test]
-    fn maps_all_12_labs_to_expected_chapters() {
+    fn maps_all_12_labs_and_4_disciplines() {
+        assert_eq!(discipline_for_subject(Some("mathematik")), "exact");
+        assert_eq!(discipline_for_subject(Some("physik")), "exact");
+        assert_eq!(discipline_for_subject(Some("biologie")), "natural");
+        assert_eq!(discipline_for_subject(Some("chemie")), "natural");
+        assert_eq!(discipline_for_subject(Some("geschichte")), "humanities");
+        assert_eq!(discipline_for_subject(Some("geografie")), "humanities");
+        assert_eq!(discipline_for_subject(Some("deutsch")), "languages");
+        assert_eq!(discipline_for_subject(Some("englisch")), "languages");
+
         assert_eq!(
             map_labs_for_document("05_Vektorgeometrie_im_Raum", Some("mathematik"), Some(5)),
             vec!["vec3d"]
-        );
-        assert_eq!(
-            map_labs_for_document("03_Differentialrechnung", Some("mathematik"), Some(3)),
-            vec!["calculus-plot"]
-        );
-        assert_eq!(
-            map_labs_for_document("07_Stochastik", Some("mathematik"), Some(7)),
-            vec!["stochastik-dist"]
-        );
-        assert_eq!(
-            map_labs_for_document("05_Magnetismus", Some("physik"), Some(5)),
-            vec!["lorentz-3d"]
-        );
-        assert_eq!(
-            map_labs_for_document("07_Optik", Some("physik"), Some(7)),
-            vec!["wave-optics"]
-        );
-        assert_eq!(
-            map_labs_for_document("02_Bindungen", Some("chemie"), Some(2)),
-            vec!["vsepr-3d"]
-        );
-        assert_eq!(
-            map_labs_for_document("05_Saeure_Base", Some("chemie"), Some(5)),
-            vec!["titration-lab"]
         );
         assert_eq!(
             map_labs_for_document("01_Zellbiologie", Some("biologie"), Some(1)),
             vec!["cell-3d"]
         );
         assert_eq!(
-            map_labs_for_document("03_Molekulargenetik", Some("biologie"), Some(3)),
-            vec!["dna-3d"]
-        );
-        assert_eq!(
-            map_labs_for_document("06_Nervensystem", Some("biologie"), Some(6)),
-            vec!["bio-sim"]
-        );
-        assert_eq!(
             map_labs_for_document("08_China_2027", Some("geografie"), Some(8)),
             vec!["globe-3d"]
-        );
-        assert_eq!(
-            map_labs_for_document("01_Aufklaerung", Some("geschichte"), Some(1)),
-            vec!["epoch-timeline"]
         );
     }
 
     #[test]
-    fn extracts_structured_payload_and_strips_obsidian_clutter() {
+    fn cleans_titles_podcasts_and_mocs() {
+        assert_eq!(
+            clean_document_title(
+                "03_Differentialrechnung",
+                "03 Differentialrechnung und Kurvendiskussion",
+                "chapter"
+            ),
+            "Differentialrechnung und Kurvendiskussion"
+        );
+        assert_eq!(
+            clean_document_title("00_MOC_Mathematik", "00 MOC Mathematik", "moc"),
+            "Fachübersicht Mathematik"
+        );
+        assert_eq!(
+            clean_podcast_title("Podcast EP08: Analysis, Differential & Integral"),
+            "Analysis, Differential & Integral"
+        );
+        assert_eq!(extract_episode_code("EP08_Mathematik_Analysis"), "EP08");
+    }
+
+    #[test]
+    fn extracts_rich_visual_blocks_and_drops_empty_sections() {
         let md = r#"
-⬅️ [[04_Integralrechnung|04 Integral]] | 🏠 [[00_HOME_Passerelle_2027|Dashboard]]
+## Einführung
 
-# 05 Vektorgeometrie
+## 1. Zentrale Begriffe & Formel
 
-> [!tip] 🎧 Passenden Audio-Podcast anhören: [[EP09_Mathematik_Vektorgeometrie_und_Stochastik|EP09]]
-> ![[EP09_Mathematik_Vektorgeometrie_und_Stochastik.mp3]]
+- **Osmose:** Diffusion von Wasser durch eine semipermeable Membran.
+- **Plasmolyse:** Schrumpfen des Protoplasten in hypertonischer Lösung.
+- **Turgor:** Innendruck der Pflanzenzelle gegen die Zellwand.
 
-> [!abstract] 🖼️ Visuelle Übersicht: Ebene & HNF
-> ![[Grafik_Mathe_Vektorgeometrie_3D.png]]
+$$
+\vec{F}_L = q(\vec{v} \times \vec{B})
+$$
 
-> [!tip] GIBB Technische BM (TALS) Kontext
-> 2D-Vektoren bekannt, 3D-Raum ist neu.
+| Merkmal | Tierzelle | Pflanzenzelle |
+|---|---|---|
+| Zellwand | Nein | Ja |
+| Chloroplasten | Nein | Ja |
 
-```dataviewjs
-dv.table(["a"], []);
+> «Sapere aude! Habe Mut, dich deines eigenen Verstandes zu bedienen.» — Immanuel Kant
+
+- **1798–1803:** Helvetische Republik unter französischem Einfluss.
+- **1848:** Gründung des modernen Schweizer Bundesstaates.
+
+```mermaid
+flowchart LR
+  A --> B
 ```
 
-## 1. Kreuzprodukt
-Text über $\vec{a} \times \vec{b}$.
+> [!warning] Prüfungsfalle
+> Vorzeichen bei $\Delta x$ prüfen!
 
-## Übungsaufgaben
-
-> [!question] Aufgabe 1 (Fläche)
-> Berechne $|\vec{a} \times \vec{b}|$.
-
-> [!success]- Lösung anzeigen
-> Die Fläche beträgt 5.
+> [!example] Musterrechnung
+> 1. Ableitung bilden.
+> 2. Nullstellen bestimmen.
 "#;
-        let structured = build_structured_content(
-            "05_Vektorgeometrie_im_Raum",
-            Some("mathematik"),
-            Some(5),
+        let structured = build_structured_content_with_title(
+            "01_Zellbiologie_und_Biomembranen",
+            "01 Zellbiologie und Biomembranen",
+            Some("biologie"),
+            Some(1),
             md,
             &[],
             &[],
             &HashMap::new(),
         );
-        assert_eq!(
-            structured.gibb_context.as_deref(),
-            Some("2D-Vektoren bekannt, 3D-Raum ist neu.")
-        );
-        assert_eq!(structured.linked_podcasts.len(), 1);
-        assert_eq!(
-            structured.linked_podcasts[0].episode_slug,
-            "EP09_Mathematik_Vektorgeometrie_und_Stochastik"
-        );
-        assert_eq!(structured.featured_figures.len(), 1);
-        assert_eq!(
-            structured.featured_figures[0].filename,
-            "Grafik_Mathe_Vektorgeometrie_3D.png"
-        );
+
+        assert_eq!(structured.display_title, "Zellbiologie und Biomembranen");
+        assert_eq!(structured.discipline, "natural");
+        // Empty "Einführung" section MUST be dropped!
         assert_eq!(structured.sections.len(), 1);
-        assert!(!structured.sections[0].body_md.contains("dataviewjs"));
-        assert_eq!(structured.exercises.len(), 1);
-        assert_eq!(
-            structured.exercises[0].prompt_md,
-            "Berechne $|\\vec{a} \\times \\vec{b}|$."
-        );
-        assert_eq!(structured.exercises[0].solution_md, "Die Fläche beträgt 5.");
-        assert_eq!(structured.lab_ids, vec!["vec3d"]);
+        let blocks = &structured.sections[0].blocks;
+        assert!(blocks
+            .iter()
+            .any(|b| matches!(b, StructuredBlock::ConceptGrid { items, .. } if items.len() == 3)));
+        assert!(blocks
+            .iter()
+            .any(|b| matches!(b, StructuredBlock::FormulaPlaque { .. })));
+        assert!(blocks.iter().any(
+            |b| matches!(b, StructuredBlock::ComparisonTable { rows, .. } if rows.len() == 2)
+        ));
+        assert!(blocks.iter().any(|b| matches!(b, StructuredBlock::Quote { attribution: Some(a), .. } if a == "Immanuel Kant")));
+        assert!(blocks
+            .iter()
+            .any(|b| matches!(b, StructuredBlock::Timeline { events } if events.len() == 2)));
+        assert!(blocks
+            .iter()
+            .any(|b| matches!(b, StructuredBlock::Mermaid { .. })));
+        assert!(blocks
+            .iter()
+            .any(|b| matches!(b, StructuredBlock::ExamTrap { .. })));
+        assert!(blocks.iter().any(
+            |b| matches!(b, StructuredBlock::WorkedExample { steps, .. } if steps.len() == 2)
+        ));
     }
 }

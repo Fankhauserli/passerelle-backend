@@ -130,6 +130,15 @@ fn make_config(issuer: &str) -> Arc<Config> {
         opensearch_username: None,
         opensearch_password: None,
         opensearch_ca_cert: None,
+        s3_endpoint: None,
+        s3_bucket: None,
+        s3_region: "us-east-1".into(),
+        s3_access_key_id: None,
+        s3_secret_access_key: None,
+        s3_force_path_style: true,
+        valkey_url: None,
+        valkey_addrs: None,
+        valkey_password: None,
     })
 }
 
@@ -312,6 +321,10 @@ fn build_test_app(issuer: &str) -> axum::Router {
         pool,
         oidc,
         opensearch: None,
+        media_store: Arc::new(passerelle_backend::media::LocalMediaStore::new(
+            std::path::PathBuf::from("/tmp/passerelle-test-media"),
+        )),
+        cache: None,
         rate_limiter: passerelle_backend::http::security::RateLimiter::new(),
         metrics_handle,
     };
