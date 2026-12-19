@@ -665,6 +665,11 @@ async fn build_gamification_snapshot(
     }
 
     let lvl = compute_level(total_xp);
+    let unlocked_achievements: Vec<&'static str> = achievements
+        .iter()
+        .filter(|a| a.unlocked)
+        .map(|a| a.id)
+        .collect();
 
     Ok(json!({
         "total_xp": total_xp,
@@ -678,5 +683,6 @@ async fn build_gamification_snapshot(
         "daily_xp_goal": daily_xp_goal,
         "heatmap": heatmap,
         "achievements": achievements,
+        "unlocked_achievements": unlocked_achievements,
     }))
 }

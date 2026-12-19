@@ -171,7 +171,12 @@ pub fn clean_document_title(slug: &str, raw_title: &str, doc_type: &str) -> Stri
             return "Grafiken-Atlas".into();
         }
         let cleaned = subj.trim_start_matches("Mathematik ").trim().to_string();
-        let display_name = if cleaned.is_empty() { subj } else { cleaned };
+        let raw_name = if cleaned.is_empty() { subj } else { cleaned };
+        let mut chars = raw_name.chars();
+        let display_name = match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => raw_name,
+        };
         return format!("Fachübersicht {display_name}")
             .replace("Fachübersicht Fachübersicht", "Fachübersicht");
     }

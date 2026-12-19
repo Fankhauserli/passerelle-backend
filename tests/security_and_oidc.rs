@@ -483,3 +483,41 @@ async fn router_sync_rejects_cookie_missing_sha_and_traversal() {
             || traversal_resp.status() == StatusCode::NOT_FOUND
     );
 }
+
+#[tokio::test]
+async fn router_protects_sketches_guided_prefs_and_gamification_routes() {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use tower::ServiceExt;
+
+    let app = build_test_app("https://auth.voyagera.ch");
+
+    for (method, path) in [
+        (Method::GET, "/api/study/sketches/chapter/01_Zellbiologie"),
+        (Method::PUT, "/api/study/sketches/chapter/01_Zellbiologie"),
+        (
+            Method::DELETE,
+            "/api/study/sketches/chapter/01_Zellbiologie",
+        ),
+        (Method::GET, "/api/study/guided-today"),
+        (Method::PUT, "/api/study/prefs"),
+        (Method::POST, "/api/study/gamification/event"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method.clone())
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "{method} {path} must require auth"
+        );
+    }
+}

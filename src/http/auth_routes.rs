@@ -8,7 +8,7 @@ use crate::error::{AppError, AppResult};
 use crate::AppState;
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,7 @@ struct LoginQuery {
 async fn login(
     State(state): State<AppState>,
     Query(query): Query<LoginQuery>,
-) -> AppResult<Redirect> {
+) -> AppResult<Response> {
     let return_to = sanitize_return_to(query.return_to.as_deref());
     let oauth_state = generate_random_token(32);
     let nonce = generate_random_token(32);
@@ -56,7 +56,8 @@ async fn login(
         .build_authorization_url(&oauth_state, &nonce, &challenge)
         .await?;
 
-    Ok(Redirect::to(&auth_url))
+    // Return HTTP 302 Found per API_CONTRACT.md (not axum Redirect::to's 303).
+    Ok((StatusCode::FOUND, [(header::LOCATION, auth_url)]).into_response())
 }
 
 #[derive(Debug, Deserialize)]

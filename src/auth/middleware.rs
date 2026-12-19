@@ -1,4 +1,6 @@
-use crate::auth::session::{extract_session_cookie, lookup_session, upsert_user};
+use crate::auth::session::{
+    extract_session_cookie, lookup_session, lookup_user_id_by_sub, upsert_user,
+};
 use crate::auth::{has_required_role, verify_sync_token_ct, AuthMethod, AuthUser};
 use crate::error::AppError;
 use crate::http::security::check_csrf;
@@ -49,14 +51,21 @@ impl FromRequestParts<AppState> for RequireUser {
                 return Err(AppError::Forbidden("missing required project role".into()));
             }
 
-            let user_id = upsert_user(
-                &state.pool,
-                &claims.sub,
-                claims.email.as_deref(),
-                claims.display_name.as_deref(),
-                &claims.roles,
-            )
-            .await?;
+            // Read-only GET requests must NEVER write to DB (#31/#76 item #7).
+            let user_id = if is_mutating_method(&parts.method) {
+                upsert_user(
+                    &state.pool,
+                    &claims.sub,
+                    claims.email.as_deref(),
+                    claims.display_name.as_deref(),
+                    &claims.roles,
+                )
+                .await?
+            } else {
+                lookup_user_id_by_sub(&state.pool, &claims.sub)
+                    .await?
+                    .unwrap_or_else(uuid::Uuid::nil)
+            };
 
             AuthUser {
                 id: user_id,

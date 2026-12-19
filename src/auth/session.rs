@@ -101,6 +101,15 @@ pub async fn consume_oidc_state(pool: &PgPool, state: &str) -> AppResult<Consume
     })
 }
 
+/// Strictly read-only lookup of an existing user by Zitadel `sub` (used on GET Bearer JWT requests).
+pub async fn lookup_user_id_by_sub(pool: &PgPool, zitadel_sub: &str) -> AppResult<Option<Uuid>> {
+    let id = sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE zitadel_sub = $1")
+        .bind(zitadel_sub)
+        .fetch_optional(pool)
+        .await?;
+    Ok(id)
+}
+
 pub async fn upsert_user(
     pool: &PgPool,
     zitadel_sub: &str,
