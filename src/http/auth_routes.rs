@@ -2,10 +2,10 @@ use crate::auth::oidc::{generate_random_token, pkce_s256_challenge, sanitize_ret
 use crate::auth::session::{
     build_clear_oidc_state_cookie, build_clear_session_cookie, build_oidc_state_cookie,
     build_session_cookie, consume_oidc_state_bound, create_rotated_session, ensure_user_milestones,
-    extract_oidc_state_cookie, extract_session_cookie, revoke_session, store_oidc_state,
-    upsert_user,
+    extract_oidc_state_cookie, extract_session_cookie, revoke_session, revoke_user_sessions,
+    roles_denied, store_oidc_state, upsert_user,
 };
-use crate::auth::{has_required_role, RequireUser};
+use crate::auth::RequireUser;
 use crate::error::{AppError, AppResult};
 use crate::AppState;
 use axum::extract::{Query, State};
@@ -138,14 +138,9 @@ async fn callback(
         }
     }
 
-    if state.config.require_project_role
-        && !has_required_role(&claims.roles, &state.config.required_roles)
-    {
-        return Err(AppError::Forbidden(
-            "account lacks required Passerelle project role".into(),
-        ));
-    }
-
+    // Persist fresh authoritative roles BEFORE authorization: a login whose project roles
+    // were revoked must overwrite `users.roles` (including clearing them) and invalidate
+    // every existing session, instead of being rejected while old roles stay in place.
     let user_id = upsert_user(
         &state.pool,
         &claims.sub,
@@ -154,6 +149,21 @@ async fn callback(
         &claims.roles,
     )
     .await?;
+
+    if roles_denied(
+        state.config.require_project_role,
+        &claims.roles,
+        &state.config.required_roles,
+    ) {
+        revoke_user_sessions(&state.pool, user_id).await?;
+        tracing::warn!(
+            user_id = %user_id,
+            "login denied by project role policy; revoked all active sessions"
+        );
+        return Err(AppError::Forbidden(
+            "account lacks required Passerelle project role".into(),
+        ));
+    }
 
     ensure_user_milestones(&state.pool, user_id).await?;
 

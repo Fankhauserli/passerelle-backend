@@ -1,5 +1,5 @@
 use crate::auth::oidc::generate_random_token;
-use crate::auth::{AuthMethod, AuthUser};
+use crate::auth::{has_required_role, AuthMethod, AuthUser};
 use crate::config::Config;
 use crate::error::{AppError, AppResult};
 use chrono::{DateTime, Duration, Utc};
@@ -172,6 +172,17 @@ pub async fn consume_oidc_state_bound(
     })
 }
 
+/// True when the configured project-role policy rejects the given authoritative role set.
+/// A denied login/token must revoke all active sessions for the user so role revocation
+/// cannot be bypassed by an existing cookie session surviving until idle/absolute expiry.
+pub fn roles_denied(
+    require_project_role: bool,
+    roles: &[String],
+    required_roles: &[String],
+) -> bool {
+    require_project_role && !has_required_role(roles, required_roles)
+}
+
 /// Read-only lookup of an existing user by Zitadel `sub` (used on GET Bearer JWT requests).
 /// Bearer GETs are stateless and perform no DB writes; cookie GETs only schedule the throttled
 /// session-activity touch (`touch_session`, ≤1 write per 5 minutes).
@@ -183,6 +194,21 @@ pub async fn lookup_user_id_by_sub(pool: &PgPool, zitadel_sub: &str) -> AppResul
     Ok(id)
 }
 
+/// Authoritative role overwrite: every login/upsert replaces `users.roles` with the fresh
+/// Zitadel project roles, including an empty set, so revoked roles are never retained.
+const UPSERT_USER_SQL: &str = r#"
+        INSERT INTO users (zitadel_sub, email, display_name, roles, last_login_at)
+        VALUES ($1, $2, $3, $4, now())
+        ON CONFLICT (zitadel_sub) DO UPDATE SET
+            email = COALESCE(EXCLUDED.email, users.email),
+            display_name = COALESCE(EXCLUDED.display_name, users.display_name),
+            roles = EXCLUDED.roles,
+            last_login_at = now()
+        RETURNING id
+        "#;
+
+/// Insert or update a user, always overwriting `roles` with the authoritative role set
+/// from the fresh OIDC login/token (an empty set clears previously granted roles).
 pub async fn upsert_user(
     pool: &PgPool,
     zitadel_sub: &str,
@@ -190,24 +216,13 @@ pub async fn upsert_user(
     display_name: Option<&str>,
     roles: &[String],
 ) -> AppResult<Uuid> {
-    let row = sqlx::query(
-        r#"
-        INSERT INTO users (zitadel_sub, email, display_name, roles, last_login_at)
-        VALUES ($1, $2, $3, $4, now())
-        ON CONFLICT (zitadel_sub) DO UPDATE SET
-            email = COALESCE(EXCLUDED.email, users.email),
-            display_name = COALESCE(EXCLUDED.display_name, users.display_name),
-            roles = CASE WHEN cardinality(EXCLUDED.roles) > 0 THEN EXCLUDED.roles ELSE users.roles END,
-            last_login_at = now()
-        RETURNING id
-        "#,
-    )
-    .bind(zitadel_sub)
-    .bind(email)
-    .bind(display_name)
-    .bind(roles)
-    .fetch_one(pool)
-    .await?;
+    let row = sqlx::query(UPSERT_USER_SQL)
+        .bind(zitadel_sub)
+        .bind(email)
+        .bind(display_name)
+        .bind(roles)
+        .fetch_one(pool)
+        .await?;
 
     Ok(row.try_get("id")?)
 }
@@ -335,6 +350,19 @@ pub async fn revoke_session(pool: &PgPool, raw_token: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// Revoke every still-active session for a user. Used when fresh authoritative roles fail
+/// the project-role policy, so existing cookie sessions cannot outlive role revocation.
+const REVOKE_USER_SESSIONS_SQL: &str =
+    "UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL";
+
+pub async fn revoke_user_sessions(pool: &PgPool, user_id: Uuid) -> AppResult<()> {
+    sqlx::query(REVOKE_USER_SESSIONS_SQL)
+        .bind(user_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Seed default vault milestones into `user_milestones` for this user idempotently.
 pub async fn ensure_user_milestones(pool: &PgPool, user_id: Uuid) -> AppResult<()> {
     sqlx::query(
@@ -370,5 +398,33 @@ mod tests {
         ));
         // Future timestamps (clock skew) never trigger a write.
         assert!(!session_needs_touch(now + Duration::minutes(1), now));
+    }
+
+    #[test]
+    fn roles_denied_requires_required_role_only_when_policy_enforced() {
+        let required = vec![
+            "passerelle:user".to_string(),
+            "passerelle:admin".to_string(),
+        ];
+        assert!(roles_denied(true, &[], &required));
+        assert!(roles_denied(true, &["passerelle:guest".into()], &required));
+        assert!(roles_denied(true, &["admin".into()], &required));
+        assert!(!roles_denied(true, &["passerelle:user".into()], &required));
+        assert!(!roles_denied(false, &[], &required));
+    }
+
+    #[test]
+    fn upsert_user_sql_overwrites_roles_authoritatively() {
+        assert!(UPSERT_USER_SQL.contains("roles = EXCLUDED.roles"));
+        assert!(!UPSERT_USER_SQL.contains("cardinality(EXCLUDED.roles)"));
+        assert!(!UPSERT_USER_SQL.contains("ELSE users.roles"));
+    }
+
+    #[test]
+    fn revoke_user_sessions_sql_targets_only_active_sessions_for_user() {
+        assert_eq!(
+            REVOKE_USER_SESSIONS_SQL,
+            "UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL"
+        );
     }
 }

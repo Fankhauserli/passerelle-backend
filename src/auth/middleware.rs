@@ -1,7 +1,8 @@
 use crate::auth::session::{
-    extract_session_cookie, lookup_session, lookup_user_id_by_sub, upsert_user,
+    extract_session_cookie, lookup_session, lookup_user_id_by_sub, revoke_user_sessions,
+    roles_denied, upsert_user,
 };
-use crate::auth::{has_required_role, verify_sync_token_ct, AuthMethod, AuthUser};
+use crate::auth::{verify_sync_token_ct, AuthMethod, AuthUser};
 use crate::error::AppError;
 use crate::http::security::check_csrf;
 use crate::AppState;
@@ -44,25 +45,36 @@ impl FromRequestParts<AppState> for RequireUser {
             }
             let auds = state.oidc.bearer_audiences();
             let claims = state.oidc.verify_jwt(token, &auds, None).await?;
-
-            if state.config.require_project_role
-                && !has_required_role(&claims.roles, &state.config.required_roles)
-            {
-                return Err(AppError::Forbidden("missing required project role".into()));
-            }
+            let denied = roles_denied(
+                state.config.require_project_role,
+                &claims.roles,
+                &state.config.required_roles,
+            );
 
             // Read-only GET requests must NEVER write user/content rows to DB (#31/#76 item #7);
-            // bearer tokens are stateless and carry no session to touch.
+            // bearer tokens are stateless and carry no session to touch. A role-denied GET is
+            // rejected before any DB access, so it stays read-only too; authoritative roles and
+            // session revocation are applied on OIDC callback or mutating bearer requests.
             let user_id = if is_mutating_method(&parts.method) {
-                upsert_user(
+                // Persist current authoritative roles before enforcing policy; a denied
+                // mutating token also revokes every active session (including cookie BFF).
+                let user_id = upsert_user(
                     &state.pool,
                     &claims.sub,
                     claims.email.as_deref(),
                     claims.display_name.as_deref(),
                     &claims.roles,
                 )
-                .await?
+                .await?;
+                if denied {
+                    revoke_user_sessions(&state.pool, user_id).await?;
+                    return Err(AppError::Forbidden("missing required project role".into()));
+                }
+                user_id
             } else {
+                if denied {
+                    return Err(AppError::Forbidden("missing required project role".into()));
+                }
                 lookup_user_id_by_sub(&state.pool, &claims.sub)
                     .await?
                     .unwrap_or_else(uuid::Uuid::nil)
@@ -103,9 +115,13 @@ impl FromRequestParts<AppState> for RequireUser {
                 }
             }
 
-            if state.config.require_project_role
-                && !has_required_role(&user.roles, &state.config.required_roles)
-            {
+            // `lookup_session` selects current authoritative `users.roles`, so a role
+            // revocation persisted by OIDC callback/bearer upsert applies immediately.
+            if roles_denied(
+                state.config.require_project_role,
+                &user.roles,
+                &state.config.required_roles,
+            ) {
                 return Err(AppError::Forbidden("missing required project role".into()));
             }
 

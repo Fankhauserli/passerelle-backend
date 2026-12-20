@@ -529,3 +529,38 @@ async fn router_protects_sketches_guided_prefs_and_gamification_routes() {
         );
     }
 }
+
+#[tokio::test]
+async fn role_denied_bearer_get_is_forbidden_without_db_access() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let (rsa_jwk, rsa_key) = rsa_jwk_and_encoding_key("rsa-1");
+    let (issuer, _state) = start_mock_jwks(vec![rsa_jwk]).await;
+
+    let mut claims = base_claims(&issuer, "proj-passerelle", 300);
+    let removed = claims
+        .as_object_mut()
+        .unwrap()
+        .remove("urn:zitadel:iam:org:project:proj-passerelle:roles");
+    assert!(removed.is_some());
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some("rsa-1".into());
+    let token = encode(&header, &claims, &rsa_key).unwrap();
+
+    // `build_test_app` uses an unreachable lazy pool: any DB write/lookup on this GET would
+    // fail with 500, so 403 proves the role denial path is rejected without DB access.
+    let app = build_test_app(&issuer);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/me")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
