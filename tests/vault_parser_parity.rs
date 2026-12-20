@@ -1,11 +1,16 @@
 use passerelle_backend::content::parser::parse_vault;
 use std::path::Path;
 
+/// Legacy vault-only fixture: parses the raw Obsidian vault WITHOUT the 6
+/// supplement chapters in `content/supplements`. Its fixture counts are
+/// 63 chapters / 366 objectives / 449 flashcards; production content includes
+/// the supplements and is asserted as 69 / 412 / 567 by
+/// `parses_vault_plus_supplements_for_production_content`.
 #[test]
-fn parses_real_passerelle_vault_with_full_parity() {
+fn parses_real_passerelle_vault_only_fixture() {
     let vault = Path::new("/home/fankhauserli/Work/Obsidian/Pasarelle");
     if !vault.is_dir() {
-        eprintln!("skipping vault parity test (vault not mounted in CI)");
+        eprintln!("skipping vault-only parity test (vault not mounted in CI)");
         return;
     }
 
@@ -13,7 +18,7 @@ fn parses_real_passerelle_vault_with_full_parity() {
     let s = &parsed.stats;
 
     assert_eq!(s.markdown_files, 123, "expected 123 markdown files");
-    assert_eq!(s.chapters, 63, "expected 63 study chapters");
+    assert_eq!(s.chapters, 63, "expected 63 vault-only study chapters");
     assert_eq!(
         s.bundles_excluded, 8,
         "expected 8 NotebookLM bundles excluded"
@@ -27,8 +32,11 @@ fn parses_real_passerelle_vault_with_full_parity() {
         s.total_audio_seconds
     );
     assert_eq!(s.diagrams, 58, "expected 58 diagrams/photos");
-    assert_eq!(s.objectives, 366, "expected 366 Lernziele checkboxes");
-    assert_eq!(s.flashcards, 449, "expected 449 flashcards");
+    assert_eq!(
+        s.objectives, 366,
+        "expected 366 vault-only Lernziele checkboxes"
+    );
+    assert_eq!(s.flashcards, 449, "expected 449 vault-only flashcards");
     assert_eq!(s.milestones, 8, "expected 8 milestones from 00_HOME");
     assert_eq!(
         s.wikilinks_unresolved, 0,
@@ -150,7 +158,7 @@ fn parses_real_passerelle_vault_with_full_parity() {
 }
 
 #[test]
-fn parses_vault_plus_supplements_with_69_chapters() {
+fn parses_vault_plus_supplements_for_production_content() {
     let vault = Path::new("/home/fankhauserli/Work/Obsidian/Pasarelle");
     let supplements = Path::new("content/supplements");
     if !vault.is_dir() || !supplements.is_dir() {
@@ -164,6 +172,14 @@ fn parses_vault_plus_supplements_with_69_chapters() {
     let s = &parsed.stats;
 
     assert_eq!(s.chapters, 69, "expected 63 vault + 6 supplement chapters");
+    assert_eq!(
+        s.objectives, 412,
+        "expected production total of 412 Lernziele checkboxes"
+    );
+    assert_eq!(
+        s.flashcards, 567,
+        "expected production total of 567 flashcards"
+    );
     assert_eq!(s.wikilinks_unresolved, 0, "expected 0 unresolved wikilinks");
 
     let supp_docs: Vec<_> = parsed
