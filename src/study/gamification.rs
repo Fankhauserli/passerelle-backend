@@ -6,6 +6,25 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 pub const MAX_SKETCH_BYTES: usize = 2 * 1024 * 1024; // 2 MiB max strokes payload
+pub const MAX_SKETCH_STROKES: usize = 5000;
+pub const MAX_SKETCHES_PER_USER: i64 = 50;
+
+/// Per-user per-event daily grant cap preventing XP/streak farming.
+pub fn daily_cap_for_event(event_type: &str) -> i64 {
+    match event_type {
+        "lernziel" => 20,
+        "exercise" => 40,
+        "flashcard" => 100,
+        "lab" => 6,
+        "podcast" => 6,
+        "chapter_mastered" => 10,
+        "probetest" => 5,
+        "sketch" => 15,
+        "daily_plan_complete" => 1,
+        "focus_block" => 12,
+        _ => 0,
+    }
+}
 
 pub fn validate_sketch_scope_and_key(scope: &str, item_key: &str) -> AppResult<()> {
     if !matches!(scope, "chapter" | "probetest" | "scratch") {
@@ -301,6 +320,9 @@ mod tests {
         assert_eq!(xp_for_event("chapter_mastered"), Some((100, 10)));
         assert_eq!(xp_for_event("probetest"), Some((150, 60)));
         assert_eq!(xp_for_event("arbitrary_million_xp"), None);
+        assert_eq!(daily_cap_for_event("daily_plan_complete"), 1);
+        assert_eq!(daily_cap_for_event("focus_block"), 12);
+        assert_eq!(daily_cap_for_event("unknown"), 0);
     }
 
     #[test]

@@ -153,32 +153,32 @@ pub fn discipline_for_subject(subject_slug: Option<&str>) -> &'static str {
 /// Strip leading chapter numbers (`03 `, `03_`), MOC prefixes (`00_MOC_`), and podcast prefixes.
 pub fn clean_document_title(slug: &str, raw_title: &str, doc_type: &str) -> String {
     if doc_type == "moc" || slug.starts_with("00_MOC_") {
-        let subj = raw_title
-            .replace("MOC", "")
-            .replace("00_MOC_", "")
-            .replace("00 ", "")
-            .replace(['–', '-', '_'], " ")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if subj.to_lowercase().contains("podcast") {
+        let lower = format!("{} {}", slug, raw_title).to_lowercase();
+        if lower.contains("podcast") {
             return "Podcast-Bibliothek".into();
         }
-        if subj.to_lowercase().contains("probetest") {
+        if lower.contains("probetest") {
             return "Probetest-Übersicht".into();
         }
-        if subj.to_lowercase().contains("grafik") || subj.to_lowercase().contains("skizz") {
+        if lower.contains("grafik") || lower.contains("skizz") {
             return "Grafiken-Atlas".into();
         }
-        let cleaned = subj.trim_start_matches("Mathematik ").trim().to_string();
-        let raw_name = if cleaned.is_empty() { subj } else { cleaned };
-        let mut chars = raw_name.chars();
-        let display_name = match chars.next() {
-            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-            None => raw_name,
-        };
-        return format!("Fachübersicht {display_name}")
-            .replace("Fachübersicht Fachübersicht", "Fachübersicht");
+        for (needle, label) in [
+            ("mathematik", "Fachübersicht Mathematik"),
+            ("physik", "Fachübersicht Physik"),
+            ("chemie", "Fachübersicht Chemie"),
+            ("biologie", "Fachübersicht Biologie"),
+            ("geschichte", "Fachübersicht Geschichte"),
+            ("geografie", "Fachübersicht Geografie"),
+            ("geographie", "Fachübersicht Geografie"),
+            ("deutsch", "Fachübersicht Deutsch"),
+            ("englisch", "Fachübersicht Englisch"),
+        ] {
+            if lower.contains(needle) {
+                return label.into();
+            }
+        }
+        return "Fachübersicht".into();
     }
 
     if doc_type == "podcast" || slug.starts_with("EP") {
@@ -423,6 +423,10 @@ fn split_table_row(row: &str) -> Vec<String> {
     let mut escaped = false;
     for ch in inner.chars() {
         if escaped {
+            // ONLY unescape `\|` -> `|`; preserve ALL LaTeX backslashes (`\text{CO}_2`, `\frac`, `\mu`, etc.)!
+            if ch != '|' {
+                cur.push('\\');
+            }
             cur.push(ch);
             escaped = false;
             continue;
@@ -437,6 +441,9 @@ fn split_table_row(row: &str) -> Vec<String> {
         } else {
             cur.push(ch);
         }
+    }
+    if escaped {
+        cur.push('\\');
     }
     cells.push(cur.trim().to_string());
     cells
@@ -1121,6 +1128,20 @@ mod tests {
             clean_document_title("00_MOC_Mathematik", "00 MOC Mathematik", "moc"),
             "Fachübersicht Mathematik"
         );
+        assert_eq!(
+            clean_document_title(
+                "00_MOC_Geschichte",
+                "Map of Content (MOC) Geschichte – Passerelle 2027",
+                "moc"
+            ),
+            "Fachübersicht Geschichte"
+        );
+        let row = split_table_row(
+            r#"| Gas | $\text{CO}_2$, $\text{O}_2$ | [[01_Zelle\|Zelle]] | $\frac{a}{b}$ |"#,
+        );
+        assert_eq!(row[1], r#"$\text{CO}_2$, $\text{O}_2$"#);
+        assert_eq!(row[2], "[[01_Zelle|Zelle]]");
+        assert_eq!(row[3], r#"$\frac{a}{b}$"#);
         assert_eq!(
             clean_podcast_title("Podcast EP08: Analysis, Differential & Integral"),
             "Analysis, Differential & Integral"

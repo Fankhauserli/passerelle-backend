@@ -21,8 +21,18 @@ pub fn build_clear_session_cookie(config: &Config) -> String {
     build_session_cookie(config, "", 0)
 }
 
-pub fn extract_session_cookie(headers: &axum::http::HeaderMap, config: &Config) -> Option<String> {
-    let target = config.session_cookie_name();
+pub fn build_oidc_state_cookie(config: &Config, value: &str, max_age_secs: i64) -> String {
+    let name = config.oidc_state_cookie_name();
+    let secure = if config.cookie_secure { "; Secure" } else { "" };
+    // `__Host-` prefix requires Path=/ and no Domain attribute per RFC 6265bis.
+    format!("{name}={value}; HttpOnly{secure}; SameSite=Lax; Path=/; Max-Age={max_age_secs}")
+}
+
+pub fn build_clear_oidc_state_cookie(config: &Config) -> String {
+    build_oidc_state_cookie(config, "", 0)
+}
+
+pub fn extract_named_cookie(headers: &axum::http::HeaderMap, target: &str) -> Option<String> {
     for val in headers.get_all(axum::http::header::COOKIE) {
         let Ok(raw) = val.to_str() else { continue };
         for part in raw.split(';') {
@@ -37,11 +47,23 @@ pub fn extract_session_cookie(headers: &axum::http::HeaderMap, config: &Config) 
     None
 }
 
+pub fn extract_oidc_state_cookie(
+    headers: &axum::http::HeaderMap,
+    config: &Config,
+) -> Option<String> {
+    extract_named_cookie(headers, config.oidc_state_cookie_name())
+}
+
+pub fn extract_session_cookie(headers: &axum::http::HeaderMap, config: &Config) -> Option<String> {
+    extract_named_cookie(headers, config.session_cookie_name())
+}
+
 #[derive(Debug, Clone)]
 pub struct ConsumedOidcState {
     pub nonce: String,
     pub pkce_verifier: String,
     pub return_to: String,
+    pub browser_binding_hash: Option<Vec<u8>>,
 }
 
 pub async fn store_oidc_state(
@@ -50,20 +72,23 @@ pub async fn store_oidc_state(
     nonce: &str,
     pkce_verifier: &str,
     return_to: &str,
+    browser_binding: &str,
     ttl_minutes: i64,
 ) -> AppResult<()> {
     let state_hash = hash_token(state);
+    let browser_binding_hash = hash_token(browser_binding);
     let expires_at = Utc::now() + Duration::minutes(ttl_minutes);
     sqlx::query(
         r#"
-        INSERT INTO oidc_auth_states (state_hash, nonce, pkce_verifier, return_to, expires_at)
-        VALUES ($1, $2, $3, $4, $5)
+        INSERT INTO oidc_auth_states (state_hash, nonce, pkce_verifier, return_to, browser_binding_hash, expires_at)
+        VALUES ($1, $2, $3, $4, $5, $6)
         "#,
     )
     .bind(state_hash)
     .bind(nonce)
     .bind(pkce_verifier)
     .bind(return_to)
+    .bind(browser_binding_hash)
     .bind(expires_at)
     .execute(pool)
     .await?;
@@ -81,7 +106,7 @@ pub async fn consume_oidc_state(pool: &PgPool, state: &str) -> AppResult<Consume
         UPDATE oidc_auth_states
         SET consumed_at = now()
         WHERE state_hash = $1 AND consumed_at IS NULL AND expires_at > now()
-        RETURNING nonce, pkce_verifier, return_to
+        RETURNING nonce, pkce_verifier, return_to, browser_binding_hash
         "#,
     )
     .bind(state_hash)
@@ -98,6 +123,7 @@ pub async fn consume_oidc_state(pool: &PgPool, state: &str) -> AppResult<Consume
         nonce: row.try_get("nonce")?,
         pkce_verifier: row.try_get("pkce_verifier")?,
         return_to: row.try_get("return_to")?,
+        browser_binding_hash: row.try_get("browser_binding_hash")?,
     })
 }
 
@@ -186,13 +212,14 @@ pub async fn lookup_session(pool: &PgPool, raw_token: &str) -> AppResult<Option<
     let token_hash = hash_token(raw_token);
     let row = sqlx::query(
         r#"
-        SELECT s.id AS session_id, s.roles AS session_roles, s.zitadel_sub,
+        SELECT s.id AS session_id, u.roles AS user_roles, s.zitadel_sub,
                u.id AS user_id, u.email, u.display_name
         FROM sessions s
         JOIN users u ON u.id = s.user_id
         WHERE s.token_hash = $1
           AND s.revoked_at IS NULL
           AND s.expires_at > now()
+          AND s.created_at > now() - interval '14 days'
           AND s.last_seen_at > now() - interval '7 days'
         "#,
     )
@@ -211,7 +238,8 @@ pub async fn lookup_session(pool: &PgPool, raw_token: &str) -> AppResult<Option<
         zitadel_sub: row.try_get("zitadel_sub")?,
         email: row.try_get("email")?,
         display_name: row.try_get("display_name")?,
-        roles: row.try_get("session_roles")?,
+        // Always reflect current authoritative roles from `users` so role revocations apply immediately.
+        roles: row.try_get("user_roles")?,
         auth_method: Some(AuthMethod::Cookie),
         session_id: Some(session_id),
     }))

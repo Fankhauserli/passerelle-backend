@@ -75,11 +75,11 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             security::security_headers_middleware,
         ))
+        .layer(middleware::from_fn(security::metrics_middleware))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             security::rate_limit_middleware,
         ))
-        .layer(middleware::from_fn(security::metrics_middleware))
         .layer(cors)
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())

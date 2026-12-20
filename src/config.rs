@@ -217,6 +217,14 @@ impl Config {
         })
     }
 
+    pub fn oidc_state_cookie_name(&self) -> &'static str {
+        if self.cookie_secure {
+            "__Host-passerelle_oidc_state"
+        } else {
+            "passerelle_oidc_state"
+        }
+    }
+
     pub fn session_cookie_name(&self) -> &'static str {
         if self.cookie_secure {
             "__Host-passerelle_session"

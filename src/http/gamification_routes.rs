@@ -1,8 +1,9 @@
 use crate::auth::RequireUser;
 use crate::error::{AppError, AppResult};
 use crate::study::gamification::{
-    compute_level, evaluate_achievements, newly_unlocked_ids, update_streak, validate_paper_style,
-    validate_sketch_scope_and_key, xp_for_event, AchievementMetrics, MAX_SKETCH_BYTES,
+    compute_level, daily_cap_for_event, evaluate_achievements, newly_unlocked_ids, update_streak,
+    validate_paper_style, validate_sketch_scope_and_key, xp_for_event, AchievementMetrics,
+    MAX_SKETCHES_PER_USER, MAX_SKETCH_BYTES, MAX_SKETCH_STROKES,
 };
 use crate::AppState;
 use axum::extract::{DefaultBodyLimit, Path, State};
@@ -88,8 +89,13 @@ async fn put_sketch(
     let paper_style = body.paper_style.as_deref().unwrap_or("dot");
     validate_paper_style(paper_style)?;
 
-    if !body.strokes.is_array() {
+    let Some(strokes_arr) = body.strokes.as_array() else {
         return Err(AppError::Validation("strokes must be a JSON array".into()));
+    };
+    if strokes_arr.len() > MAX_SKETCH_STROKES {
+        return Err(AppError::Validation(format!(
+            "sketch exceeds maximum of {MAX_SKETCH_STROKES} strokes"
+        )));
     }
     let serialized_len = serde_json::to_vec(&body.strokes)
         .map(|b| b.len())
@@ -98,6 +104,28 @@ async fn put_sketch(
         return Err(AppError::PayloadTooLarge(
             "sketch exceeds 2 MiB limit".into(),
         ));
+    }
+
+    // Enforce per-user sketch quota when creating a new row
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM user_sketches WHERE user_id = $1 AND scope = $2 AND item_key = $3)",
+    )
+    .bind(user.id)
+    .bind(&scope)
+    .bind(&key)
+    .fetch_one(&state.pool)
+    .await?;
+    if !exists {
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM user_sketches WHERE user_id = $1")
+                .bind(user.id)
+                .fetch_one(&state.pool)
+                .await?;
+        if count >= MAX_SKETCHES_PER_USER {
+            return Err(AppError::Validation(format!(
+                "maximum of {MAX_SKETCHES_PER_USER} saved sketches per user reached"
+            )));
+        }
     }
 
     let updated_at: DateTime<Utc> = sqlx::query_scalar(
@@ -409,6 +437,7 @@ async fn get_guided_today(
 #[derive(Debug, Deserialize)]
 struct GamificationEventBody {
     event_type: String,
+    ref_id: Option<String>,
     minutes_studied: Option<i32>,
 }
 
@@ -422,13 +451,87 @@ async fn post_gamification_event(
             "unsupported gamification event_type".into(),
         ));
     };
+    let ref_id = body
+        .ref_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| if s.len() > 128 { &s[..128] } else { s }.to_string());
     let minutes = body
         .minutes_studied
         .map(|m| m.clamp(0, 240))
         .unwrap_or(default_mins);
     let today = Utc::now().date_naive();
+    let daily_cap = daily_cap_for_event(&body.event_type);
 
     let mut tx = state.pool.begin().await?;
+
+    // Check daily cap for this event type first (prevents XP farming!)
+    let today_count: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*) FROM gamification_events
+        WHERE user_id = $1 AND event_type = $2 AND created_at::date = $3
+        "#,
+    )
+    .bind(user.id)
+    .bind(&body.event_type)
+    .bind(today)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if today_count >= daily_cap {
+        tx.rollback().await?;
+        let daily_xp_goal: i32 = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT daily_xp_goal FROM user_study_prefs WHERE user_id = $1), 200)",
+        )
+        .bind(user.id)
+        .fetch_one(&state.pool)
+        .await?;
+        let snapshot =
+            build_gamification_snapshot(&state, user.id, daily_xp_goal, today, false).await?;
+        return Ok(Json(json!({
+            "event_type": body.event_type,
+            "xp_awarded": 0,
+            "capped": true,
+            "duplicate": false,
+            "gamification": snapshot,
+        })));
+    }
+
+    // Deduplicate event by (user_id, event_type, ref_id) when ref_id is provided
+    let inserted_event_id: Option<i64> = sqlx::query_scalar(
+        r#"
+        INSERT INTO gamification_events (user_id, event_type, ref_id, xp_awarded)
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT (user_id, event_type, ref_id) WHERE ref_id IS NOT NULL DO NOTHING
+        RETURNING id
+        "#,
+    )
+    .bind(user.id)
+    .bind(&body.event_type)
+    .bind(ref_id.as_deref())
+    .bind(xp_award)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if inserted_event_id.is_none() {
+        tx.rollback().await?;
+        let daily_xp_goal: i32 = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT daily_xp_goal FROM user_study_prefs WHERE user_id = $1), 200)",
+        )
+        .bind(user.id)
+        .fetch_one(&state.pool)
+        .await?;
+        let snapshot =
+            build_gamification_snapshot(&state, user.id, daily_xp_goal, today, false).await?;
+        return Ok(Json(json!({
+            "event_type": body.event_type,
+            "xp_awarded": 0,
+            "capped": false,
+            "duplicate": true,
+            "gamification": snapshot,
+        })));
+    }
 
     let g_row = sqlx::query(
         r#"

@@ -1,7 +1,9 @@
 use crate::auth::oidc::{generate_random_token, pkce_s256_challenge, sanitize_return_to};
 use crate::auth::session::{
-    build_clear_session_cookie, build_session_cookie, consume_oidc_state, create_rotated_session,
-    ensure_user_milestones, extract_session_cookie, revoke_session, store_oidc_state, upsert_user,
+    build_clear_oidc_state_cookie, build_clear_session_cookie, build_oidc_state_cookie,
+    build_session_cookie, consume_oidc_state, create_rotated_session, ensure_user_milestones,
+    extract_oidc_state_cookie, extract_session_cookie, hash_token, revoke_session,
+    store_oidc_state, upsert_user,
 };
 use crate::auth::{has_required_role, RequireUser};
 use crate::error::{AppError, AppResult};
@@ -14,6 +16,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::Row;
+use subtle::ConstantTimeEq;
 
 pub fn auth_router() -> Router<AppState> {
     Router::new()
@@ -39,6 +42,7 @@ async fn login(
     let oauth_state = generate_random_token(32);
     let nonce = generate_random_token(32);
     let pkce_verifier = generate_random_token(48);
+    let browser_binding = generate_random_token(32);
     let challenge = pkce_s256_challenge(&pkce_verifier);
 
     store_oidc_state(
@@ -47,6 +51,7 @@ async fn login(
         &nonce,
         &pkce_verifier,
         &return_to,
+        &browser_binding,
         state.config.oidc_state_ttl_minutes,
     )
     .await?;
@@ -56,8 +61,18 @@ async fn login(
         .build_authorization_url(&oauth_state, &nonce, &challenge)
         .await?;
 
-    // Return HTTP 302 Found per API_CONTRACT.md (not axum Redirect::to's 303).
-    Ok((StatusCode::FOUND, [(header::LOCATION, auth_url)]).into_response())
+    let state_cookie = build_oidc_state_cookie(
+        &state.config,
+        &browser_binding,
+        state.config.oidc_state_ttl_minutes * 60,
+    );
+
+    // Return HTTP 302 Found per API_CONTRACT.md with browser-bound OIDC state cookie.
+    let mut resp = (StatusCode::FOUND, [(header::LOCATION, auth_url)]).into_response();
+    if let Ok(val) = state_cookie.parse() {
+        resp.headers_mut().append(header::SET_COOKIE, val);
+    }
+    Ok(resp)
 }
 
 #[derive(Debug, Deserialize)]
@@ -89,6 +104,20 @@ async fn callback(
         .ok_or_else(|| AppError::Unauthorized("missing authorization code".into()))?;
 
     let consumed = consume_oidc_state(&state.pool, oauth_state).await?;
+
+    // Verify OIDC state is bound to this initiating browser cookie (login CSRF defense).
+    let presented_binding = extract_oidc_state_cookie(&headers, &state.config)
+        .ok_or_else(|| AppError::Unauthorized("missing OIDC state binding cookie".into()))?;
+    let expected_hash = consumed
+        .browser_binding_hash
+        .as_deref()
+        .ok_or_else(|| AppError::Unauthorized("missing OIDC state binding".into()))?;
+    let presented_hash = hash_token(&presented_binding);
+    let binding_ok: bool = presented_hash.ct_eq(expected_hash).into();
+    if !binding_ok {
+        return Err(AppError::Unauthorized("OIDC state binding mismatch".into()));
+    }
+
     let tokens = state
         .oidc
         .exchange_code(code, &consumed.pkce_verifier)
@@ -162,8 +191,12 @@ async fn callback(
     let safe_return = sanitize_return_to(Some(&consumed.return_to));
     let redirect_target = format!("{}{}", state.config.frontend_origin, safe_return);
 
+    let clear_state_cookie = build_clear_oidc_state_cookie(&state.config);
     let mut resp = (StatusCode::FOUND, [(header::LOCATION, redirect_target)]).into_response();
     if let Ok(val) = cookie.parse() {
+        resp.headers_mut().append(header::SET_COOKIE, val);
+    }
+    if let Ok(val) = clear_state_cookie.parse() {
         resp.headers_mut().append(header::SET_COOKIE, val);
     }
     Ok(resp)
@@ -206,21 +239,32 @@ async fn get_me(
     State(state): State<AppState>,
     RequireUser(user): RequireUser,
 ) -> AppResult<Json<MeResponse>> {
-    let row = sqlx::query(
-        "SELECT email, display_name, preferred_lang, theme, roles FROM users WHERE id = $1",
-    )
-    .bind(user.id)
-    .fetch_one(&state.pool)
-    .await?;
+    // Use fetch_optional so a first-time Bearer GET before any POST returns 200 cleanly (never 500!).
+    let row =
+        sqlx::query("SELECT email, display_name, preferred_lang, theme FROM users WHERE id = $1")
+            .bind(user.id)
+            .fetch_optional(&state.pool)
+            .await?;
 
-    Ok(Json(MeResponse {
-        id: user.id,
-        email: row.try_get("email")?,
-        display_name: row.try_get("display_name")?,
-        preferred_lang: row.try_get("preferred_lang")?,
-        theme: row.try_get("theme")?,
-        roles: user.roles,
-    }))
+    if let Some(row) = row {
+        Ok(Json(MeResponse {
+            id: user.id,
+            email: row.try_get("email")?,
+            display_name: row.try_get("display_name")?,
+            preferred_lang: row.try_get("preferred_lang")?,
+            theme: row.try_get("theme")?,
+            roles: user.roles,
+        }))
+    } else {
+        Ok(Json(MeResponse {
+            id: user.id,
+            email: user.email,
+            display_name: user.display_name,
+            preferred_lang: "de".to_string(),
+            theme: "system".to_string(),
+            roles: user.roles,
+        }))
+    }
 }
 
 #[derive(Debug, Deserialize)]

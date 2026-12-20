@@ -302,27 +302,36 @@ pub async fn metrics_middleware(req: Request<Body>, next: Next) -> Response<Body
     let status = res.status().as_u16().to_string();
     let elapsed = start.elapsed().as_secs_f64();
 
-    // Collapse high-cardinality paths to coarse groups for Prometheus labels
-    let route_group = if path.starts_with("/api/chapters/") {
-        "/api/chapters/:slug"
-    } else if path.starts_with("/api/documents/") {
-        "/api/documents/:slug"
-    } else if path.starts_with("/api/subjects/") {
-        "/api/subjects/:slug"
-    } else if path.starts_with("/api/probetests/") {
-        "/api/probetests/:slug"
-    } else if path.starts_with("/api/podcasts/") {
-        "/api/podcasts/:slug"
-    } else if path.starts_with("/api/media/audio/") {
-        "/api/media/audio/:file"
-    } else if path.starts_with("/api/media/diagrams/") {
-        "/api/media/diagrams/:file"
-    } else if path.starts_with("/api/admin/sync/media/") {
-        "/api/admin/sync/media"
-    } else if path.starts_with("/api/study/") {
-        "/api/study/*"
-    } else {
-        &path
+    // Strict low-cardinality route allowlist; collapse ALL unknown paths to `__other__`.
+    let route_group = match path.as_str() {
+        "/healthz"
+        | "/readyz"
+        | "/api/healthz"
+        | "/api/readyz"
+        | "/auth/login"
+        | "/auth/callback"
+        | "/auth/logout"
+        | "/api/me"
+        | "/api/dashboard"
+        | "/api/subjects"
+        | "/api/schedule"
+        | "/api/probetests"
+        | "/api/podcasts"
+        | "/api/diagrams"
+        | "/api/search"
+        | "/api/admin/sync/status"
+        | "/api/admin/sync/content" => path.as_str(),
+        p if p.starts_with("/api/chapters/") => "/api/chapters/:slug",
+        p if p.starts_with("/api/documents/") => "/api/documents/:slug",
+        p if p.starts_with("/api/subjects/") => "/api/subjects/:slug",
+        p if p.starts_with("/api/probetests/") => "/api/probetests/:slug",
+        p if p.starts_with("/api/podcasts/") => "/api/podcasts/:slug",
+        p if p.starts_with("/api/media/audio/") => "/api/media/audio/:file",
+        p if p.starts_with("/api/media/diagrams/") => "/api/media/diagrams/:file",
+        p if p.starts_with("/api/admin/sync/media/") => "/api/admin/sync/media",
+        p if p.starts_with("/api/study/sketches/") => "/api/study/sketches/:scope/:key",
+        p if p.starts_with("/api/study/") => "/api/study/*",
+        _ => "__other__",
     };
 
     metrics::counter!(

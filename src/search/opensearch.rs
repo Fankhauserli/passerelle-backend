@@ -158,7 +158,7 @@ impl OpenSearchClient {
                     "subject_slug": d.subject_slug,
                     "title": d.title,
                     "tags": d.tags.join(" "),
-                    "body": d.plain_text,
+                    "body": clean_search_text(&d.plain_text),
                 }),
             );
 
@@ -184,7 +184,7 @@ impl OpenSearchClient {
                             "subject_slug": d.subject_slug,
                             "title": format!("{} — {}", d.title, title),
                             "tags": "uebung aufgabe",
-                            "body": format!("{prompt}\n{sol}"),
+                            "body": clean_search_text(&format!("{prompt}\n{sol}")),
                         }),
                     );
                 }
@@ -392,7 +392,7 @@ impl OpenSearchClient {
                         .get("subject_slug")
                         .and_then(Value::as_str)
                         .map(String::from),
-                    snippet: sanitize_highlight_snippet(raw_snippet),
+                    snippet: sanitize_highlight_snippet(&clean_search_text(raw_snippet)),
                     rank: h.get("_score").and_then(Value::as_f64).unwrap_or(0.0),
                 });
             }
@@ -400,6 +400,31 @@ impl OpenSearchClient {
 
         Ok((total, hits))
     }
+}
+
+/// Strip Obsidian callout markers (`[!tip]`, `[!warning]`, etc.), embeds, and LaTeX delimiters
+/// so search snippets read cleanly for learners.
+pub fn clean_search_text(input: &str) -> String {
+    static CALLOUT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static EMBED_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static WIKI_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let callout_re = CALLOUT_RE
+        .get_or_init(|| regex::Regex::new(r"\[![a-zA-Z]+\][+-]?\s*").expect("callout re"));
+    let embed_re =
+        EMBED_RE.get_or_init(|| regex::Regex::new(r"!\[\[[^\]]+\]\]").expect("embed re"));
+    let wiki_re = WIKI_RE.get_or_init(|| regex::Regex::new(r"\[\[([^\]]+)\]\]").expect("wiki re"));
+
+    let s1 = embed_re.replace_all(input, " ");
+    let s2 = callout_re.replace_all(&s1, " ");
+    let s3 = wiki_re.replace_all(&s2, |caps: &regex::Captures| {
+        let inner = caps[1].replace("\\|", "|");
+        inner.split('|').next_back().unwrap_or("").to_string()
+    });
+    s3.replace("$$", " ")
+        .replace('$', "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Strictly escape all HTML except literal `<mark>` and `</mark>` tags.
@@ -461,6 +486,18 @@ mod tests {
         assert!(!clean.contains("<script>"));
         assert!(!clean.contains("<img"));
         assert!(clean.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn clean_search_text_strips_callouts_embeds_and_latex() {
+        let raw =
+            "> [!tip] ![[Grafik_Bio.png]] [[01_Zelle|Zelle]] $$\\vec{a} \\times \\vec{b}$$ $CO_2$";
+        let cleaned = clean_search_text(raw);
+        assert!(!cleaned.contains("[!tip]"));
+        assert!(!cleaned.contains("![["));
+        assert!(!cleaned.contains("$$"));
+        assert!(!cleaned.contains('$'));
+        assert!(cleaned.contains("Zelle"));
     }
 
     #[test]

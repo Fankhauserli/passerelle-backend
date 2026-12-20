@@ -180,7 +180,17 @@ impl MediaStore for S3MediaStore {
             .header(header::AUTHORIZATION, &auth);
 
         if let Some(range) = range_header {
-            req = req.header(header::RANGE, range);
+            // Validate byte-range syntax before forwarding to S3 (prevents malformed/oversized range abuse)
+            let trimmed = range.trim();
+            if !trimmed.starts_with("bytes=")
+                || trimmed.len() > 64
+                || !trimmed[6..]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'-')
+            {
+                return Err(AppError::RangeNotSatisfiable(0));
+            }
+            req = req.header(header::RANGE, trimmed);
         }
 
         let resp = req
