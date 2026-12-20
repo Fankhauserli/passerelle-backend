@@ -148,3 +148,51 @@ fn parses_real_passerelle_vault_with_full_parity() {
         .count();
     assert_eq!(bundles_searchable, 0);
 }
+
+#[test]
+fn parses_vault_plus_supplements_with_69_chapters() {
+    let vault = Path::new("/home/fankhauserli/Work/Obsidian/Pasarelle");
+    let supplements = Path::new("content/supplements");
+    if !vault.is_dir() || !supplements.is_dir() {
+        eprintln!("skipping vault+supplements parity test");
+        return;
+    }
+
+    let parsed =
+        passerelle_backend::content::parser::parse_vault_with_supplements(vault, Some(supplements))
+            .expect("vault + supplements parse must succeed");
+    let s = &parsed.stats;
+
+    assert_eq!(s.chapters, 69, "expected 63 vault + 6 supplement chapters");
+    assert_eq!(s.wikilinks_unresolved, 0, "expected 0 unresolved wikilinks");
+
+    let supp_docs: Vec<_> = parsed
+        .payload
+        .documents
+        .iter()
+        .filter(|d| d.vault_path.starts_with("supplements/"))
+        .collect();
+    assert_eq!(supp_docs.len(), 6, "expected 6 supplement docs");
+
+    for doc in supp_docs {
+        let ex_len = doc.structured_json["exercises"]
+            .as_array()
+            .map_or(0, Vec::len);
+        let fc_len = doc.structured_json["chapter_flashcards"]
+            .as_array()
+            .map_or(0, Vec::len);
+        let sec_len = doc.structured_json["sections"]
+            .as_array()
+            .map_or(0, Vec::len);
+        assert!(ex_len >= 12, "{} has only {ex_len} exercises", doc.slug);
+        assert!(fc_len >= 15, "{} has only {fc_len} flashcards", doc.slug);
+        assert!(sec_len >= 3, "{} has only {sec_len} sections", doc.slug);
+        for sec in doc.structured_json["sections"].as_array().unwrap() {
+            assert!(
+                !sec["blocks"].as_array().unwrap().is_empty(),
+                "empty section in supplement {}",
+                doc.slug
+            );
+        }
+    }
+}

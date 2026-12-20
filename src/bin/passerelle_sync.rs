@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
-use passerelle_backend::content::parser::parse_vault;
+use passerelle_backend::content::parser::parse_vault_with_supplements;
 use passerelle_backend::content::sync::SyncStatusManifest;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -14,6 +14,10 @@ struct Args {
     /// Path to the read-only Obsidian vault root
     #[arg(long)]
     vault: PathBuf,
+
+    /// Optional directory containing SMK-2023 supplement chapters (auto-detects content/supplements)
+    #[arg(long)]
+    supplements: Option<PathBuf>,
 
     /// Parse and validate vault without sending HTTP requests
     #[arg(long, default_value_t = false)]
@@ -33,7 +37,16 @@ async fn main() -> Result<()> {
     let args = Args::parse();
 
     println!("Parsing vault: {}", args.vault.display());
-    let parsed = parse_vault(&args.vault)?;
+    let auto_supplements = PathBuf::from("content/supplements");
+    let effective_supplements = args.supplements.as_deref().or_else(|| {
+        auto_supplements
+            .is_dir()
+            .then_some(auto_supplements.as_path())
+    });
+    if let Some(sdir) = effective_supplements {
+        println!("Including supplements: {}", sdir.display());
+    }
+    let parsed = parse_vault_with_supplements(&args.vault, effective_supplements)?;
     let s = &parsed.stats;
 
     let total_mins = s.total_audio_seconds / 60;

@@ -901,6 +901,16 @@ fn parse_diagram_title(filename: &str) -> String {
 
 /// Parse the complete Passerelle Obsidian vault (read-only!).
 pub fn parse_vault(vault_root: &Path) -> Result<ParsedVault> {
+    parse_vault_with_supplements(vault_root, None)
+}
+
+/// Parse the Passerelle Obsidian vault plus an optional supplements directory (e.g. `content/supplements`).
+/// Supplements follow the exact same folder layout (`01_Mathematik/*.md`, etc.), reject duplicate slugs,
+/// and participate in wikilink resolution, Lernziele, `#flashcards`, FTS, OpenSearch, and `blocks[]`.
+pub fn parse_vault_with_supplements(
+    vault_root: &Path,
+    supplements_root: Option<&Path>,
+) -> Result<ParsedVault> {
     if !vault_root.is_dir() {
         return Err(anyhow!(
             "vault path does not exist or is not a directory: {}",
@@ -909,7 +919,7 @@ pub fn parse_vault(vault_root: &Path) -> Result<ParsedVault> {
     }
 
     let subjects = canonical_subjects();
-    let mut md_paths = Vec::new();
+    let mut md_paths: Vec<(String, String, std::path::PathBuf)> = Vec::new(); // (display_vault_path, classify_rel_path, full_path)
     let mut media_disk_audio: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
     let mut media_disk_diagrams: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
     let mut transcript_paths: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
@@ -933,7 +943,7 @@ pub fn parse_vault(vault_root: &Path) -> Result<ParsedVault> {
             .replace('\\', "/");
 
         if rel.ends_with(".md") {
-            md_paths.push((rel, path.to_path_buf()));
+            md_paths.push((rel.clone(), rel, path.to_path_buf()));
         } else if rel.starts_with("10_Podcasts/Audio/") && rel.ends_with(".mp3") {
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 media_disk_audio.insert(name.to_string(), path.to_path_buf());
@@ -951,6 +961,32 @@ pub fn parse_vault(vault_root: &Path) -> Result<ParsedVault> {
             {
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                     media_disk_diagrams.insert(name.to_string(), path.to_path_buf());
+                }
+            }
+        }
+    }
+
+    if let Some(supp_root) = supplements_root {
+        if supp_root.is_dir() {
+            for entry in WalkDir::new(supp_root)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(|e| {
+                    let name = e.file_name().to_string_lossy();
+                    !(e.depth() > 0 && name.starts_with('.'))
+                })
+            {
+                let entry = entry?;
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(supp_root)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if rel.ends_with(".md") {
+                    md_paths.push((format!("supplements/{rel}"), rel, path.to_path_buf()));
                 }
             }
         }
@@ -977,12 +1013,20 @@ pub fn parse_vault(vault_root: &Path) -> Result<ParsedVault> {
     let mut bundles_excluded = 0usize;
     let mut embeds_total = 0usize;
 
-    for (rel_path, full_path) in &md_paths {
+    for (rel_path, classify_rel, full_path) in &md_paths {
         let stem = full_path
             .file_stem()
             .and_then(|s| s.to_str())
             .ok_or_else(|| anyhow!("invalid filename: {}", full_path.display()))?
             .to_string();
+
+        if slug_set.contains(&stem) {
+            return Err(anyhow!(
+                "duplicate document slug '{}' detected at {}",
+                stem,
+                rel_path
+            ));
+        }
 
         let raw_bytes = fs::read(full_path)
             .with_context(|| format!("failed reading {}", full_path.display()))?;
@@ -993,7 +1037,7 @@ pub fn parse_vault(vault_root: &Path) -> Result<ParsedVault> {
         let (fm_raw, body) = split_frontmatter(&raw_text);
         let fm_json = parse_frontmatter_json(fm_raw);
 
-        let (doc_type, folder_subject, include_in_search) = classify_doc(rel_path, &stem);
+        let (doc_type, folder_subject, include_in_search) = classify_doc(classify_rel, &stem);
         let subject_slug = fm_json
             .get("subject")
             .and_then(Value::as_str)
