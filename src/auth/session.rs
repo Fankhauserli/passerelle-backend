@@ -291,10 +291,14 @@ pub async fn lookup_session(pool: &PgPool, raw_token: &str) -> AppResult<Option<
 }
 
 pub async fn touch_session(pool: &PgPool, session_id: Uuid) {
-    let _ = sqlx::query("UPDATE sessions SET last_seen_at = now() WHERE id = $1")
-        .bind(session_id)
-        .execute(pool)
-        .await;
+    // Throttled sliding-TTL refresh: at most one write per session every 5 minutes.
+    let _ = sqlx::query(
+        "UPDATE sessions SET last_seen_at = now() \
+         WHERE id = $1 AND last_seen_at < now() - interval '5 minutes'",
+    )
+    .bind(session_id)
+    .execute(pool)
+    .await;
 }
 
 pub async fn revoke_session(pool: &PgPool, raw_token: &str) -> AppResult<()> {

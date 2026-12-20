@@ -85,13 +85,14 @@ impl FromRequestParts<AppState> for RequireUser {
             };
 
             // CSRF guard on ALL mutating cookie-authenticated requests.
-            // GETs stay strictly read-only (no DB write); sessions enforce a 7d idle TTL
-            // (refreshed on mutating actions) and a 14d absolute TTL in `lookup_session`.
+            // Sessions enforce a 7d sliding idle TTL and a 14d absolute TTL in `lookup_session`;
+            // `touch_session` refreshes `last_seen_at` at most once per 5 minutes, so active
+            // readers never expire while GET endpoints stay free of user/content writes.
             if is_mutating_method(&parts.method) {
                 check_csrf(&parts.headers, &state.config)?;
-                if let Some(sid) = user.session_id {
-                    crate::auth::session::touch_session(&state.pool, sid).await;
-                }
+            }
+            if let Some(sid) = user.session_id {
+                crate::auth::session::touch_session(&state.pool, sid).await;
             }
 
             if state.config.require_project_role

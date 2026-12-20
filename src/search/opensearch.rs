@@ -422,6 +422,7 @@ pub fn clean_search_text(input: &str) -> String {
     });
     s3.replace("$$", " ")
         .replace('$', "")
+        .replace(['*', '`'], " ")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -464,35 +465,46 @@ pub fn clean_snippet_text(input: &str) -> String {
     }
 
     let s = space_cmd_re.replace_all(&s, " ");
-    let s = cmd_re.replace_all(&s, |caps: &regex::Captures| match &caps[1] {
-        "times" => "×",
-        "cdot" => "·",
-        "approx" => "≈",
-        "neq" | "ne" => "≠",
-        "leq" | "le" => "≤",
-        "geq" | "ge" => "≥",
-        "pm" => "±",
-        "rightarrow" | "to" => "→",
-        "Rightarrow" => "⇒",
-        "leftrightarrow" => "↔",
-        "infty" => "∞",
-        "Delta" => "Δ",
-        "alpha" => "α",
-        "beta" => "β",
-        "gamma" => "γ",
-        "delta" => "δ",
-        "lambda" => "λ",
-        "mu" => "μ",
-        "pi" => "π",
-        "sigma" => "σ",
-        "omega" => "ω",
-        "sum" => "∑",
-        "int" => "∫",
-        "partial" => "∂",
-        "in" => "∈",
-        "notin" => "∉",
-        "subset" => "⊂",
-        _ => " ",
+    let s = cmd_re.replace_all(&s, |caps: &regex::Captures| -> String {
+        match &caps[1] {
+            "times" => "×".to_string(),
+            "cdot" => "·".to_string(),
+            "approx" => "≈".to_string(),
+            "neq" | "ne" => "≠".to_string(),
+            "leq" | "le" => "≤".to_string(),
+            "geq" | "ge" => "≥".to_string(),
+            "pm" => "±".to_string(),
+            "rightarrow" | "to" => "→".to_string(),
+            "Rightarrow" => "⇒".to_string(),
+            "leftrightarrow" => "↔".to_string(),
+            "infty" => "∞".to_string(),
+            "Delta" => "Δ".to_string(),
+            "alpha" => "α".to_string(),
+            "beta" => "β".to_string(),
+            "gamma" => "γ".to_string(),
+            "delta" => "δ".to_string(),
+            "lambda" => "λ".to_string(),
+            "mu" => "μ".to_string(),
+            "pi" => "π".to_string(),
+            "sigma" => "σ".to_string(),
+            "omega" => "ω".to_string(),
+            "sum" => "∑".to_string(),
+            "int" => "∫".to_string(),
+            "partial" => "∂".to_string(),
+            "in" => "∈".to_string(),
+            "notin" => "∉".to_string(),
+            "subset" => "⊂".to_string(),
+            // Mathematical function names are prose — keep them readable in snippets
+            // (`\ln(x^2+1)` → `ln(x^2+1)`, `\frac{\sin(2x)}{x}` → `sin(2x)/x`).
+            "ln" | "lg" | "log" | "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "arcsin"
+            | "arccos" | "arctan" | "sinh" | "cosh" | "tanh" | "coth" | "exp" | "lim" | "max"
+            | "min" | "sup" | "inf" | "det" | "dim" | "deg" | "gcd" | "lcm" | "mod" | "bmod"
+            | "ker" | "arg" => caps[1].to_string(),
+            // Pure TeX layout/spacing commands: drop them completely so delimiters stay attached.
+            "big" | "Big" | "bigg" | "Bigg" | "left" | "right" | "displaystyle" | "textstyle"
+            | "scriptstyle" | "limits" | "nolimits" | "quad" | "qquad" => String::new(),
+            _ => " ".to_string(),
+        }
     });
 
     s.replace(['{', '}', '\\'], "")
@@ -591,6 +603,21 @@ mod tests {
         assert!(!snippet.contains('{'));
         assert!(!snippet.contains('}'));
         assert!(!snippet.contains('\\'));
+    }
+
+    #[test]
+    fn clean_snippet_text_keeps_math_functions_and_drops_markdown_markers() {
+        let raw = r#"Die <mark>Kettenregel</mark>: $\ln(x^2+1)$ und $\frac{\sin(2x)}{x}$ \big(1 Pkt.\big) *(1 Pkt.)* `code`"#;
+        let snippet = clean_snippet_text(raw);
+        assert!(snippet.contains("<mark>Kettenregel</mark>"));
+        assert!(snippet.contains("ln(x^2+1)"), "got: {snippet}");
+        assert!(snippet.contains("sin(2x)/x"), "got: {snippet}");
+        assert!(snippet.contains("(1 Pkt.)"), "got: {snippet}");
+        assert!(!snippet.contains('*'), "got: {snippet}");
+        assert!(!snippet.contains('`'), "got: {snippet}");
+        assert!(!snippet.contains('\\'), "got: {snippet}");
+        assert!(!snippet.contains('{'), "got: {snippet}");
+        assert!(!snippet.contains('}'), "got: {snippet}");
     }
 
     #[test]
