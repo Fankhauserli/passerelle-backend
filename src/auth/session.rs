@@ -172,7 +172,9 @@ pub async fn consume_oidc_state_bound(
     })
 }
 
-/// Strictly read-only lookup of an existing user by Zitadel `sub` (used on GET Bearer JWT requests).
+/// Read-only lookup of an existing user by Zitadel `sub` (used on GET Bearer JWT requests).
+/// Bearer GETs are stateless and perform no DB writes; cookie GETs only schedule the throttled
+/// session-activity touch (`touch_session`, ≤1 write per 5 minutes).
 pub async fn lookup_user_id_by_sub(pool: &PgPool, zitadel_sub: &str) -> AppResult<Option<Uuid>> {
     let id = sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE zitadel_sub = $1")
         .bind(zitadel_sub)
@@ -253,12 +255,17 @@ pub async fn create_rotated_session(
     Ok((raw_token, expires_at))
 }
 
-pub async fn lookup_session(pool: &PgPool, raw_token: &str) -> AppResult<Option<AuthUser>> {
+/// Look up a valid cookie session and return the authenticated user plus its `last_seen_at`
+/// timestamp (used by the middleware to skip scheduling no-op activity touches).
+pub async fn lookup_session(
+    pool: &PgPool,
+    raw_token: &str,
+) -> AppResult<Option<(AuthUser, DateTime<Utc>)>> {
     let token_hash = hash_token(raw_token);
     let row = sqlx::query(
         r#"
         SELECT s.id AS session_id, u.roles AS user_roles, s.zitadel_sub,
-               u.id AS user_id, u.email, u.display_name
+               u.id AS user_id, u.email, u.display_name, s.last_seen_at
         FROM sessions s
         JOIN users u ON u.id = s.user_id
         WHERE s.token_hash = $1
@@ -277,21 +284,37 @@ pub async fn lookup_session(pool: &PgPool, raw_token: &str) -> AppResult<Option<
     };
 
     let session_id: Uuid = row.try_get("session_id")?;
+    let last_seen_at: DateTime<Utc> = row.try_get("last_seen_at")?;
 
-    Ok(Some(AuthUser {
-        id: row.try_get("user_id")?,
-        zitadel_sub: row.try_get("zitadel_sub")?,
-        email: row.try_get("email")?,
-        display_name: row.try_get("display_name")?,
-        // Always reflect current authoritative roles from `users` so role revocations apply immediately.
-        roles: row.try_get("user_roles")?,
-        auth_method: Some(AuthMethod::Cookie),
-        session_id: Some(session_id),
-    }))
+    Ok(Some((
+        AuthUser {
+            id: row.try_get("user_id")?,
+            zitadel_sub: row.try_get("zitadel_sub")?,
+            email: row.try_get("email")?,
+            display_name: row.try_get("display_name")?,
+            // Always reflect current authoritative roles from `users` so role revocations apply immediately.
+            roles: row.try_get("user_roles")?,
+            auth_method: Some(AuthMethod::Cookie),
+            session_id: Some(session_id),
+        },
+        last_seen_at,
+    )))
 }
 
+/// Sliding-session activity touch interval; mirrors the SQL predicate in `touch_session`.
+pub const SESSION_TOUCH_INTERVAL_MINUTES: i64 = 5;
+
+/// True when `last_seen_at` is older than the 5-minute throttle window (matching the SQL
+/// predicate `last_seen_at < now() - interval '5 minutes'`). Lets the middleware avoid
+/// spawning a background query for a touch that would be a no-op.
+pub fn session_needs_touch(last_seen_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    last_seen_at + Duration::minutes(SESSION_TOUCH_INTERVAL_MINUTES) < now
+}
+
+/// Throttled sliding-TTL refresh: at most one write per session every 5 minutes.
+/// The middleware calls this from a spawned task off the request path when
+/// `session_needs_touch` is true, so cookie GETs never block on this DB write.
 pub async fn touch_session(pool: &PgPool, session_id: Uuid) {
-    // Throttled sliding-TTL refresh: at most one write per session every 5 minutes.
     let _ = sqlx::query(
         "UPDATE sessions SET last_seen_at = now() \
          WHERE id = $1 AND last_seen_at < now() - interval '5 minutes'",
@@ -326,4 +349,26 @@ pub async fn ensure_user_milestones(pool: &PgPool, user_id: Uuid) -> AppResult<(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_touch_predicate_matches_five_minute_threshold() {
+        let now = Utc::now();
+        assert!(!session_needs_touch(now, now));
+        assert!(!session_needs_touch(now - Duration::minutes(5), now));
+        assert!(!session_needs_touch(
+            now - Duration::minutes(4) - Duration::seconds(59),
+            now
+        ));
+        assert!(session_needs_touch(
+            now - Duration::minutes(5) - Duration::seconds(1),
+            now
+        ));
+        // Future timestamps (clock skew) never trigger a write.
+        assert!(!session_needs_touch(now + Duration::minutes(1), now));
+    }
 }

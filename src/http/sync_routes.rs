@@ -2,7 +2,7 @@ use crate::auth::RequireAdminSync;
 use crate::content::sync::{get_sync_status, store_media_via_store, upsert_content_batch};
 use crate::content::SyncContentPayload;
 use crate::error::{AppError, AppResult};
-use crate::media::validate_media_filename;
+use crate::media::{validate_media_filename, EncryptObjectOutcome};
 use crate::AppState;
 use axum::body::{to_bytes, Body};
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
@@ -10,11 +10,15 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use futures::StreamExt;
 use serde_json::json;
+use sqlx::Row;
 use subtle::ConstantTimeEq;
 
 const MAX_AUDIO_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DIAGRAM_BYTES: usize = 16 * 1024 * 1024;
+/// Bounded concurrency for legacy media migration (caps peak memory).
+const MEDIA_MIGRATION_CONCURRENCY: usize = 2;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -23,6 +27,7 @@ pub fn router() -> Router<AppState> {
             "/content",
             post(sync_content).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
+        .route("/media/encrypt-existing", post(encrypt_existing_media))
         .route(
             "/media/{kind}/{filename}",
             put(sync_media).layer(DefaultBodyLimit::disable()),
@@ -72,6 +77,79 @@ async fn sync_content(
         "deleted": result.deleted,
         "opensearch_indexed": opensearch_indexed,
         "cache_invalidated": cache_invalidated,
+        "media_backend": state.media_store.backend_name(),
+    })))
+}
+
+/// Idempotently encrypt all existing plaintext `media_assets` objects in place.
+/// Admin-sync protected (`X-Sync-Token` or `Authorization: Bearer <SYNC_ADMIN_TOKEN>`).
+async fn encrypt_existing_media(
+    State(state): State<AppState>,
+    _: RequireAdminSync,
+) -> AppResult<impl IntoResponse> {
+    if !state.media_store.encryption_at_rest_enabled() {
+        return Err(AppError::Conflict(
+            "media encryption at rest is not enabled".into(),
+        ));
+    }
+
+    let rows = sqlx::query("SELECT storage_rel_path FROM media_assets ORDER BY storage_rel_path")
+        .fetch_all(&state.pool)
+        .await?;
+    let mut paths: Vec<String> = Vec::with_capacity(rows.len());
+    for row in rows {
+        paths.push(row.try_get::<String, _>("storage_rel_path")?);
+    }
+    let scanned = paths.len();
+
+    let store = state.media_store.clone();
+    let results: Vec<(String, AppResult<EncryptObjectOutcome>)> =
+        futures::stream::iter(paths.into_iter().map(|rel_path| {
+            let store = store.clone();
+            async move {
+                let outcome = store.encrypt_plaintext_object(&rel_path).await;
+                (rel_path, outcome)
+            }
+        }))
+        .buffer_unordered(MEDIA_MIGRATION_CONCURRENCY)
+        .collect()
+        .await;
+
+    let mut encrypted = 0usize;
+    let mut already_encrypted = 0usize;
+    let mut failed = 0usize;
+    let mut plaintext_bytes = 0u64;
+    let mut ciphertext_bytes = 0u64;
+    let mut errors = Vec::new();
+    for (rel_path, result) in results {
+        match result {
+            Ok(EncryptObjectOutcome::AlreadyEncrypted) => already_encrypted += 1,
+            Ok(EncryptObjectOutcome::Encrypted {
+                plaintext_bytes: p,
+                ciphertext_bytes: c,
+            }) => {
+                encrypted += 1;
+                plaintext_bytes += p;
+                ciphertext_bytes += c;
+            }
+            Err(e) => {
+                failed += 1;
+                tracing::warn!(%rel_path, error = %e, "failed encrypting legacy media object");
+                if errors.len() < 20 {
+                    errors.push(json!({ "rel_path": rel_path, "error": e.to_string() }));
+                }
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "scanned": scanned,
+        "encrypted": encrypted,
+        "already_encrypted": already_encrypted,
+        "failed": failed,
+        "plaintext_bytes_encrypted": plaintext_bytes,
+        "ciphertext_bytes_written": ciphertext_bytes,
+        "errors": errors,
         "media_backend": state.media_store.backend_name(),
     })))
 }

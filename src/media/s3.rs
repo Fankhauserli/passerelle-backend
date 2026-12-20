@@ -246,8 +246,7 @@ mod tests {
 
     type MockBucket = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
-    #[tokio::test]
-    async fn s3_put_and_range_get_with_sigv4_and_key_validation() {
+    async fn spawn_mock_s3() -> (String, MockBucket) {
         let store: MockBucket = Arc::new(Mutex::new(HashMap::new()));
         let app = Router::new()
             .route(
@@ -311,7 +310,7 @@ mod tests {
                     },
                 ),
             )
-            .with_state(store);
+            .with_state(store.clone());
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -319,15 +318,24 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let s3 = S3MediaStore::new(S3Config {
-            endpoint: format!("http://{addr}"),
+        (format!("http://{addr}"), store)
+    }
+
+    fn s3_config(endpoint: String) -> S3Config {
+        S3Config {
+            endpoint,
             bucket: "passerelle-media".into(),
             region: "us-east-1".into(),
             access_key_id: "test-ak".into(),
             secret_access_key: "test-sk".into(),
             force_path_style: true,
-        })
-        .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn s3_put_and_range_get_with_sigv4_and_key_validation() {
+        let (endpoint, _bucket) = spawn_mock_s3().await;
+        let s3 = S3MediaStore::new(s3_config(endpoint)).unwrap();
 
         let payload = b"0123456789abcdef";
         s3.put_object("audio/EP01_Test.mp3", "audio/mpeg", payload)
@@ -351,6 +359,84 @@ mod tests {
             .is_err());
         assert!(s3
             .put_object("audio/a\0b.mp3", "audio/mpeg", b"x")
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn encrypted_store_over_s3_mock_encrypts_at_rest_and_serves_plaintext_ranges() {
+        let (endpoint, bucket) = spawn_mock_s3().await;
+        let raw_s3 = S3MediaStore::new(s3_config(endpoint)).unwrap();
+        let key = crate::media::MediaEncryptionKey::from_hex(&"5a".repeat(32)).unwrap();
+        let store = crate::media::EncryptedMediaStore::with_chunk_size(Arc::new(raw_s3), key, 1024)
+            .unwrap();
+        assert_eq!(store.backend_name(), "s3+encrypted");
+
+        let payload: Vec<u8> = (0..(1024 * 2 + 200)).map(|i| (i % 251) as u8).collect();
+        store
+            .put_object("audio/EP02_Enc.mp3", "audio/mpeg", &payload)
+            .await
+            .unwrap();
+
+        // Raw S3 object is ciphertext with magic, never plaintext bytes.
+        let raw = bucket
+            .lock()
+            .unwrap()
+            .get("audio/EP02_Enc.mp3")
+            .cloned()
+            .unwrap();
+        assert_eq!(&raw[..4], b"PSL1");
+        assert_eq!(
+            raw.len() as u64,
+            crate::media::crypto::Layout::encrypted_size_for(payload.len() as u64, 1024).unwrap()
+        );
+        assert!(!raw.windows(payload.len()).any(|w| w == payload.as_slice()));
+
+        // Full GET streams plaintext with plaintext Content-Length.
+        let stream = store.get_object("audio/EP02_Enc.mp3", None).await.unwrap();
+        assert!(!stream.is_partial);
+        assert_eq!(stream.content_length, payload.len() as u64);
+        assert!(stream.content_range.is_none());
+        assert_eq!(
+            stream.body.collect().await.unwrap().to_bytes().to_vec(),
+            payload
+        );
+
+        // Range GET spanning chunk boundaries via SigV4 Range GETs.
+        let stream = store
+            .get_object("audio/EP02_Enc.mp3", Some("bytes=1000-2100"))
+            .await
+            .unwrap();
+        assert!(stream.is_partial);
+        assert_eq!(stream.content_length, 1101);
+        assert_eq!(
+            stream.content_range.as_deref(),
+            Some(format!("bytes 1000-2100/{}", payload.len()).as_str())
+        );
+        assert_eq!(
+            stream.body.collect().await.unwrap().to_bytes().to_vec(),
+            payload[1000..=2100]
+        );
+
+        // Legacy plaintext object already in the bucket is still served unchanged.
+        bucket.lock().unwrap().insert(
+            "diagrams/Legacy.png".to_string(),
+            b"\x89PNG legacy".to_vec(),
+        );
+        let stream = store
+            .get_object("diagrams/Legacy.png", Some("bytes=0-3"))
+            .await
+            .unwrap();
+        assert!(stream.is_partial);
+        assert_eq!(stream.content_length, 4);
+        assert_eq!(
+            stream.body.collect().await.unwrap().to_bytes().to_vec(),
+            b"\x89PNG"
+        );
+
+        // Traversal keys are rejected before any HTTP request.
+        assert!(store
+            .get_object("../other-bucket/secret.mp3", None)
             .await
             .is_err());
     }

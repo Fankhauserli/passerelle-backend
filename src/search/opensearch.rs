@@ -3,6 +3,7 @@ use anyhow::{anyhow, Context, Result};
 use reqwest::Certificate;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -16,6 +17,37 @@ pub struct SearchHit {
     pub subject_slug: Option<String>,
     pub snippet: String,
     pub rank: f64,
+    /// For collapsed transcript results: number of matching turns in this episode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_count: Option<usize>,
+}
+
+/// Aggregated counts for search filter chips. `kinds` ignores the active kind filter
+/// (but respects the subject filter) so the UI can always offer every matching type.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SearchFacets {
+    #[serde(default)]
+    pub kinds: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub subjects: BTreeMap<String, usize>,
+}
+
+impl SearchFacets {
+    pub fn is_empty(&self) -> bool {
+        self.kinds.is_empty() && self.subjects.is_empty()
+    }
+}
+
+/// Result of `OpenSearchClient::search`.
+///
+/// `total` is the number of raw matching documents reported by OpenSearch after the
+/// active filters (each transcript turn counts individually). `hits` is the collapsed
+/// page: transcript turns sharing an episode slug are merged into one row.
+#[derive(Debug, Clone, Default)]
+pub struct SearchOutcome {
+    pub total: usize,
+    pub facets: SearchFacets,
+    pub hits: Vec<SearchHit>,
 }
 
 #[derive(Debug, Clone)]
@@ -284,6 +316,19 @@ impl OpenSearchClient {
     }
 
     /// Build the typo-tolerant fuzzy German OpenSearch query body.
+    ///
+    /// Relevance strategy:
+    /// - recall: `multi_match` on title^4/tags^2/body with `fuzziness: AUTO` and
+    ///   `prefix_length: 2` (typos still match, but `Kettenregel` can no longer fuzzy-match
+    ///   `Knotenregel` across the first two letters), requiring at least ~70% of query terms
+    ///   (`minimum_should_match`) so multi-word queries prefer documents matching more terms;
+    /// - precision boosts: exact title/body phrases (`match_phrase`), exact (non-fuzzy) term
+    ///   matches in title/tags, and an all-terms `multi_match` for multi-word queries;
+    /// - mild kind preference via `function_score` (chapters/probetests > podcasts > diagrams
+    ///   > exercises/transcripts/flashcards) while keeping transcripts discoverable;
+    /// - filters: `subject_slug` is a regular filter; `kind` is a `post_filter` so the
+    ///   `kinds` aggregation always counts every matching kind for the subject;
+    /// - highlight: up to 2 body fragments of 150 chars, HTML-encoded `<mark>` tags.
     pub fn build_search_query(
         raw_q: &str,
         kind: Option<&str>,
@@ -291,57 +336,132 @@ impl OpenSearchClient {
         limit: i64,
         offset: i64,
     ) -> Value {
+        Self::build_search_query_with_min(
+            raw_q,
+            kind,
+            subject,
+            limit,
+            offset,
+            min_terms_to_match(raw_q),
+        )
+    }
+
+    /// Build the query body with an explicit `minimum_should_match` clause (used to relax
+    /// multi-word queries to OR semantics when the strict pass finds no documents).
+    fn build_search_query_with_min(
+        raw_q: &str,
+        kind: Option<&str>,
+        subject: Option<&str>,
+        limit: i64,
+        offset: i64,
+        min_terms: usize,
+    ) -> Value {
         let mut filters = Vec::new();
-        if let Some(k) = kind.filter(|s| !s.is_empty()) {
-            filters.push(json!({ "term": { "kind": k } }));
-        }
         if let Some(s) = subject.filter(|s| !s.is_empty()) {
             filters.push(json!({ "term": { "subject_slug": s } }));
         }
+        let post_filter = kind
+            .filter(|s| !s.is_empty())
+            .map(|k| json!({ "term": { "kind": k } }));
 
-        json!({
+        let term_count = query_term_count(raw_q);
+        let mut should = vec![
+            json!({ "match_phrase": { "title": { "query": raw_q, "boost": 8.0 } } }),
+            json!({ "match_phrase": { "body": { "query": raw_q, "boost": 3.0 } } }),
+            json!({
+                "match": {
+                    "title": { "query": raw_q, "fuzziness": 0, "operator": "and", "boost": 6.0 }
+                }
+            }),
+            json!({
+                "match": {
+                    "tags": { "query": raw_q, "fuzziness": 0, "operator": "and", "boost": 3.0 }
+                }
+            }),
+        ];
+        if term_count > 1 {
+            // Reward documents that contain every query term (not just the required majority).
+            should.push(json!({
+                "multi_match": {
+                    "query": raw_q,
+                    "fields": ["title^4", "tags^2", "body"],
+                    "fuzziness": "AUTO",
+                    "prefix_length": 2,
+                    "operator": "and",
+                    "boost": 5.0
+                }
+            }));
+        }
+
+        let bool_query = json!({
+            "bool": {
+                "must": [{
+                    "multi_match": {
+                        "query": raw_q,
+                        "fields": ["title^4", "tags^2", "body"],
+                        "fuzziness": "AUTO",
+                        "prefix_length": 2,
+                        "operator": "or",
+                        "minimum_should_match": min_terms.max(1)
+                    }
+                }],
+                "should": should,
+                "filter": filters
+            }
+        });
+
+        let mut body = json!({
             "from": offset.max(0),
             "size": limit.clamp(1, 100),
+            "track_total_hits": true,
             "query": {
-                "bool": {
-                    "must": [{
-                        "multi_match": {
-                            "query": raw_q,
-                            "fields": ["title^4", "tags^2", "body"],
-                            "fuzziness": "AUTO",
-                            "prefix_length": 1,
-                            "operator": "or"
+                "function_score": {
+                    "query": bool_query,
+                    "functions": [
+                        // Catch-all base weight keeps `sum` + `multiply` at 1.0x for the
+                        // unboosted kinds (exercise/transcript/flashcard/note) instead of 0.
+                        { "weight": 1.0 },
+                        {
+                            "filter": { "terms": { "kind": ["chapter", "probetest"] } },
+                            "weight": 0.3
+                        },
+                        {
+                            "filter": { "term": { "kind": "podcast" } },
+                            "weight": 0.2
+                        },
+                        {
+                            "filter": { "term": { "kind": "diagram" } },
+                            "weight": 0.05
                         }
-                    }],
-                    "filter": filters
+                    ],
+                    "score_mode": "sum",
+                    "boost_mode": "multiply"
                 }
+            },
+            "aggs": {
+                "kinds": { "terms": { "field": "kind", "size": 12 } },
+                "subjects": { "terms": { "field": "subject_slug", "size": 12 } }
             },
             "highlight": {
                 "encoder": "html",
                 "pre_tags": ["<mark>"],
                 "post_tags": ["</mark>"],
                 "fields": {
-                    "body": { "fragment_size": 160, "number_of_fragments": 1 },
+                    "body": { "fragment_size": 150, "number_of_fragments": 2 },
                     "title": { "number_of_fragments": 0 }
                 }
             }
-        })
+        });
+        if let Some(pf) = post_filter {
+            body["post_filter"] = pf;
+        }
+        body
     }
 
-    pub async fn search(
-        &self,
-        raw_q: &str,
-        kind: Option<&str>,
-        subject: Option<&str>,
-        limit: i64,
-        offset: i64,
-    ) -> Result<(usize, Vec<SearchHit>)> {
-        let url = format!("{}/{}/_search", self.base_url, self.index);
-        let body = Self::build_search_query(raw_q, kind, subject, limit, offset);
-
+    async fn execute_search(&self, url: &str, body: &Value) -> Result<Value> {
         let resp = self
-            .apply_auth(self.http.post(&url))
-            .json(&body)
+            .apply_auth(self.http.post(url))
+            .json(body)
             .timeout(Duration::from_secs(5))
             .send()
             .await
@@ -353,26 +473,93 @@ impl OpenSearchClient {
                 resp.status()
             ));
         }
+        resp.json().await.context("invalid OpenSearch JSON")
+    }
 
-        let json: Value = resp.json().await.context("invalid OpenSearch JSON")?;
-        let total = json
-            .pointer("/hits/total/value")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
+    /// Execute a fuzzy search and return `SearchOutcome { total, facets, hits }`.
+    ///
+    /// Transcript documents are indexed per turn and share an episode slug/title; duplicate
+    /// transcript hits for the same episode are collapsed into one result carrying
+    /// `group_count = Some(N)` when N > 1. Raw hits are over-fetched (bounded to 500) so
+    /// collapsing still fills the requested page; `offset`/`limit` apply after collapsing.
+    /// `total` is OpenSearch's raw matching-document count after filters (transcript turns
+    /// count individually), while `facets` comes from aggregations that ignore the kind
+    /// `post_filter` but respect the subject filter. Multi-word queries whose strict
+    /// `minimum_should_match` pass finds nothing are retried once with OR semantics.
+    pub async fn search(
+        &self,
+        raw_q: &str,
+        kind: Option<&str>,
+        subject: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<SearchOutcome> {
+        let url = format!("{}/{}/_search", self.base_url, self.index);
+        let page_limit = limit.clamp(1, 100) as usize;
+        let offset = offset.max(0) as usize;
+        let term_count = query_term_count(raw_q);
 
-        let mut hits = Vec::new();
-        if let Some(arr) = json.pointer("/hits/hits").and_then(Value::as_array) {
-            for h in arr {
+        // The shared curriculum index is small (~3k docs); scanning at most 500 raw hits in
+        // 100-hit pages is bounded, while giving collapsed transcript results room to fill a page.
+        const RAW_PAGE_SIZE: i64 = 100;
+        const MAX_RAW_HITS: usize = 500;
+
+        let mut raw_hits: Vec<SearchHit> = Vec::new();
+        let mut raw_offset: i64 = 0;
+        let mut raw_total: usize = 0;
+        let mut facets = SearchFacets::default();
+        let mut relaxed = false;
+
+        loop {
+            let min_terms = if relaxed {
+                1
+            } else {
+                min_terms_to_match(raw_q)
+            };
+            let body = Self::build_search_query_with_min(
+                raw_q,
+                kind,
+                subject,
+                RAW_PAGE_SIZE,
+                raw_offset,
+                min_terms,
+            );
+            let json = self.execute_search(&url, &body).await?;
+            let page_total = parse_total(&json);
+            if raw_offset == 0 {
+                raw_total = page_total;
+                facets = parse_search_facets(&json);
+            }
+            let page_hits = json
+                .pointer("/hits/hits")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+
+            // Strict multi-term pass found nothing: retry once with OR semantics (min 1 term).
+            if raw_offset == 0
+                && page_hits.is_empty()
+                && page_total == 0
+                && !relaxed
+                && term_count > 1
+            {
+                relaxed = true;
+                continue;
+            }
+
+            for h in page_hits {
                 let src = match h.get("_source") {
                     Some(s) => s,
                     None => continue,
                 };
-                let raw_snippet = h
-                    .pointer("/highlight/body/0")
-                    .or_else(|| h.pointer("/highlight/title/0"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                hits.push(SearchHit {
+                let title =
+                    clean_result_title(src.get("title").and_then(Value::as_str).unwrap_or(""));
+                let body_fragments = highlight_fragments(h, "body");
+                let title_fragment = highlight_fragments(h, "title").into_iter().next();
+                let source_body = src.get("body").and_then(Value::as_str).unwrap_or("");
+                let snippet =
+                    build_highlight_snippet(&body_fragments, title_fragment, source_body, &title);
+                raw_hits.push(SearchHit {
                     kind: src
                         .get("kind")
                         .and_then(Value::as_str)
@@ -383,23 +570,262 @@ impl OpenSearchClient {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string(),
-                    title: src
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
+                    title,
                     subject_slug: src
                         .get("subject_slug")
                         .and_then(Value::as_str)
                         .map(String::from),
-                    snippet: sanitize_highlight_snippet(&clean_snippet_text(raw_snippet)),
+                    snippet,
                     rank: h.get("_score").and_then(Value::as_f64).unwrap_or(0.0),
+                    group_count: None,
                 });
+            }
+
+            let page_len = page_hits.len();
+            raw_offset += page_len as i64;
+            let page_exhausted = page_len < RAW_PAGE_SIZE as usize;
+            if page_len == 0
+                || page_exhausted
+                || raw_hits.len() >= MAX_RAW_HITS
+                || raw_hits.len() >= raw_total
+                || raw_offset >= raw_total as i64
+                || raw_offset >= MAX_RAW_HITS as i64
+            {
+                break;
+            }
+            if collapse_transcript_hits(raw_hits.clone()).len() >= offset + page_limit {
+                break;
             }
         }
 
-        Ok((total, hits))
+        let collapsed = collapse_transcript_hits(raw_hits);
+        let page = collapsed
+            .into_iter()
+            .skip(offset)
+            .take(page_limit)
+            .collect::<Vec<_>>();
+        Ok(SearchOutcome {
+            total: raw_total,
+            facets,
+            hits: page,
+        })
     }
+}
+
+/// Number of whitespace-separated query terms.
+fn query_term_count(raw_q: &str) -> usize {
+    raw_q.split_whitespace().filter(|t| !t.is_empty()).count()
+}
+
+/// Strict-pass `minimum_should_match`: all terms for single/two/three-term queries
+/// (70% rounded up), then ~70% for longer queries. A single term always requires 1 match.
+pub fn min_terms_to_match(raw_q: &str) -> usize {
+    let n = query_term_count(raw_q);
+    if n <= 1 {
+        1
+    } else {
+        (n * 7).div_ceil(10)
+    }
+}
+
+fn parse_total(json: &Value) -> usize {
+    match json.pointer("/hits/total") {
+        Some(Value::Object(o)) => o.get("value").and_then(Value::as_u64).unwrap_or(0) as usize,
+        Some(Value::Number(n)) => n.as_u64().unwrap_or(0) as usize,
+        _ => 0,
+    }
+}
+
+/// Parse `aggregations.kinds.buckets` and `aggregations.subjects.buckets`. Missing
+/// aggregations (e.g. older mocks/responses) yield an empty `SearchFacets`.
+pub fn parse_search_facets(json: &Value) -> SearchFacets {
+    fn buckets(json: &Value, name: &str) -> BTreeMap<String, usize> {
+        let mut out = BTreeMap::new();
+        let path = format!("/aggregations/{name}/buckets");
+        if let Some(arr) = json.pointer(&path).and_then(Value::as_array) {
+            for bucket in arr {
+                if let Some(key) = bucket.get("key").and_then(Value::as_str) {
+                    let count =
+                        bucket.get("doc_count").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    out.insert(key.to_string(), count);
+                }
+            }
+        }
+        out
+    }
+    SearchFacets {
+        kinds: buckets(json, "kinds"),
+        subjects: buckets(json, "subjects"),
+    }
+}
+
+fn highlight_fragments(hit: &Value, field: &str) -> Vec<String> {
+    hit.pointer(&format!("/highlight/{field}"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .take(2)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn strip_mark_tags(input: &str) -> String {
+    input
+        .replace("<mark>", "")
+        .replace("</mark>", "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn normalize_for_compare(input: &str) -> String {
+    input
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+fn truncate_snippet_preview(input: &str, max_chars: usize) -> String {
+    let cleaned = clean_snippet_text(input);
+    if cleaned.chars().count() <= max_chars {
+        return cleaned;
+    }
+    let mut out: String = cleaned.chars().take(max_chars).collect();
+    if let Some(idx) = out.rfind(' ') {
+        if idx > max_chars / 2 {
+            out.truncate(idx);
+        }
+    }
+    let trimmed = out.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-' | '–' | '(')
+    });
+    format!("{trimmed}…")
+}
+
+/// Build a sanitized snippet from highlight fragments, avoiding rows whose snippet merely
+/// repeats the title. Up to two body fragments are joined with `" … "`; when no usable body
+/// highlight exists, a non-duplicate title highlight is used, otherwise a short preview of
+/// the source body.
+pub fn build_highlight_snippet(
+    body_fragments: &[String],
+    title_fragment: Option<String>,
+    source_body: &str,
+    cleaned_title: &str,
+) -> String {
+    let title_key = normalize_for_compare(cleaned_title);
+
+    // 1. Body highlights (up to 2 distinct fragments joined for richer context).
+    let mut cleaned_body: Vec<String> = Vec::new();
+    for fragment in body_fragments.iter().take(2) {
+        let cleaned = clean_snippet_text(fragment);
+        if !cleaned.trim().is_empty() && !cleaned_body.contains(&cleaned) {
+            cleaned_body.push(cleaned);
+        }
+    }
+    if !cleaned_body.is_empty() {
+        let candidate = sanitize_highlight_snippet(&cleaned_body.join(" … "));
+        let plain_key = normalize_for_compare(&strip_mark_tags(&candidate));
+        if title_key.is_empty() || plain_key != title_key {
+            return candidate;
+        }
+    }
+
+    // 2. Title highlight, unless it is just the full title repeated verbatim.
+    if let Some(fragment) = title_fragment {
+        let candidate = sanitize_highlight_snippet(&clean_snippet_text(&fragment));
+        let plain_key = normalize_for_compare(&strip_mark_tags(&candidate));
+        if !candidate.trim().is_empty() && (title_key.is_empty() || plain_key != title_key) {
+            return candidate;
+        }
+    }
+
+    // 3. Fallback: beginning of the document body.
+    if !source_body.trim().is_empty() {
+        let preview = truncate_snippet_preview(source_body, 220);
+        if !preview.trim().is_empty() && normalize_for_compare(&preview) != title_key {
+            return sanitize_highlight_snippet(&preview);
+        }
+    }
+
+    String::new()
+}
+
+/// Collapse duplicate transcript hits for the same episode into a single result.
+///
+/// Transcript documents are indexed once per turn and all share the episode slug; without
+/// collapsing, one episode can crowd a result page with near-identical rows. Only `kind ==
+/// "transcript"` hits are merged: chapters, exercises, and flashcards intentionally share
+/// their document slug and must remain separate results. When more than one turn of an
+/// episode matched, the merged hit carries `group_count = Some(N)` so clients can render
+/// "N Textstellen" without baking UI copy into the snippet.
+pub fn collapse_transcript_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for h in &hits {
+        if h.kind == "transcript" {
+            *counts.entry(h.slug.clone()).or_insert(0) += 1;
+        }
+    }
+
+    let mut seen_episodes: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(hits.len());
+    for mut h in hits {
+        if h.kind == "transcript" {
+            let count = counts.get(&h.slug).copied().unwrap_or(1);
+            if !seen_episodes.insert(h.slug.clone()) {
+                continue;
+            }
+            if count > 1 {
+                h.group_count = Some(count);
+            }
+        }
+        out.push(h);
+    }
+    out
+}
+
+/// Clean Markdown formatting from a search result title for plain-text display.
+///
+/// Strips paired emphasis markers (`**`, `__`, `*`, `_`), inline-code backticks, leading
+/// blockquote markers, any leftover `**`, and collapses whitespace. Underscores inside words
+/// (`CO_2`, `snake_case`) are preserved; only paired emphasis or delimiters at word boundaries
+/// are removed. The result is plain text (the frontend renders it as text, never HTML).
+pub fn clean_result_title(input: &str) -> String {
+    static BLOCKQUOTE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static BOLD_STAR_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static BOLD_UNDER_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static ITALIC_STAR_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static ITALIC_UNDER_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+
+    let blockquote_re = BLOCKQUOTE_RE
+        .get_or_init(|| regex::Regex::new(r"(?m)^[ \t]*>+[ \t]*").expect("blockquote re"));
+    let bold_star_re = BOLD_STAR_RE.get_or_init(|| {
+        regex::Regex::new(r"\*\*([^\s*](?:[^*]*?[^\s*])?)\*\*").expect("bold star re")
+    });
+    let bold_under_re = BOLD_UNDER_RE.get_or_init(|| {
+        regex::Regex::new(r"\b__([^\s_](?:[\s\S]*?[^\s_])?)__\b").expect("bold under re")
+    });
+    let italic_star_re = ITALIC_STAR_RE.get_or_init(|| {
+        regex::Regex::new(r"\*([^\s*](?:[^*]*?[^\s*])?)\*").expect("italic star re")
+    });
+    let italic_under_re = ITALIC_UNDER_RE.get_or_init(|| {
+        regex::Regex::new(r"\b_([^\s_](?:[^_]*?[^\s_])?)_\b").expect("italic under re")
+    });
+
+    let s = blockquote_re.replace_all(input, "");
+    let s = s.replace('`', "");
+    let s = bold_star_re.replace_all(&s, "$1");
+    let s = bold_under_re.replace_all(&s, "$1");
+    let s = italic_star_re.replace_all(&s, "$1");
+    let s = italic_under_re.replace_all(&s, "$1");
+    s.replace("**", "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Strip Obsidian callout markers (`[!tip]`, `[!warning]`, etc.), embeds, and LaTeX delimiters
@@ -621,7 +1047,95 @@ mod tests {
     }
 
     #[test]
-    fn fuzzy_query_uses_auto_fuzziness_and_filters() {
+    fn clean_result_title_strips_markdown_and_preserves_underscores() {
+        assert_eq!(clean_result_title("**fett**"), "fett");
+        assert_eq!(clean_result_title("*kursiv*"), "kursiv");
+        assert_eq!(clean_result_title("`code`"), "code");
+        assert_eq!(
+            clean_result_title("__fett__ und _kursiv_"),
+            "fett und kursiv"
+        );
+        assert_eq!(clean_result_title("CO_2 und H_2O"), "CO_2 und H_2O");
+        assert_eq!(clean_result_title("snake_case_name"), "snake_case_name");
+        assert_eq!(
+            clean_result_title(
+                "**Auf welchen physikalischen Erhaltungssätzen beruhen die beiden Kirchhoffschen Regeln?**"
+            ),
+            "Auf welchen physikalischen Erhaltungssätzen beruhen die beiden Kirchhoffschen Regeln?"
+        );
+        assert_eq!(
+            clean_result_title("> Zitat   mit\nZeilen"),
+            "Zitat mit Zeilen"
+        );
+        assert_eq!(clean_result_title("**unclosed"), "unclosed");
+        // Titles are plain text; the helper does not generate or escape HTML markup.
+        assert_eq!(clean_result_title("<b>fett</b> **x**"), "<b>fett</b> x");
+        assert!(!clean_result_title("**x** `y`").contains('<'));
+    }
+
+    #[test]
+    fn collapse_transcript_hits_merges_episode_turns_only() {
+        fn hit(kind: &str, slug: &str, snippet: &str) -> SearchHit {
+            SearchHit {
+                kind: kind.into(),
+                slug: slug.into(),
+                title: format!("{kind} title"),
+                subject_slug: None,
+                snippet: snippet.into(),
+                rank: 1.0,
+                group_count: None,
+            }
+        }
+
+        let collapsed = collapse_transcript_hits(vec![
+            hit(
+                "transcript",
+                "EP01_Test",
+                "<mark>Photosynthese</mark> erster Treffer",
+            ),
+            hit(
+                "chapter",
+                "01_Zelle",
+                "<mark>Photosynthese</mark> im Kapitel",
+            ),
+            hit("transcript", "EP02_Test", ""),
+            hit(
+                "transcript",
+                "EP01_Test",
+                "<mark>Photosynthese</mark> zweiter Treffer",
+            ),
+            hit("exercise", "01_Zelle", "Aufgabe"),
+            hit(
+                "transcript",
+                "EP02_Test",
+                "<mark>Photosynthese</mark> dritter",
+            ),
+        ]);
+
+        assert_eq!(collapsed.len(), 4);
+        assert_eq!(collapsed[0].kind, "transcript");
+        assert_eq!(collapsed[0].slug, "EP01_Test");
+        assert_eq!(
+            collapsed[0].snippet,
+            "<mark>Photosynthese</mark> erster Treffer"
+        );
+        assert_eq!(collapsed[0].group_count, Some(2));
+        assert_eq!(collapsed[1].kind, "chapter");
+        assert_eq!(collapsed[1].group_count, None);
+        assert_eq!(collapsed[2].kind, "transcript");
+        assert_eq!(collapsed[2].slug, "EP02_Test");
+        assert_eq!(collapsed[2].snippet, "");
+        assert_eq!(collapsed[2].group_count, Some(2));
+        assert_eq!(collapsed[3].kind, "exercise");
+
+        let single = collapse_transcript_hits(vec![hit("transcript", "EP03", "nur ein Treffer")]);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].snippet, "nur ein Treffer");
+        assert_eq!(single[0].group_count, None);
+    }
+
+    #[test]
+    fn fuzzy_query_uses_auto_fuzziness_prefix_and_filters() {
         let q = OpenSearchClient::build_search_query(
             "Mitohondrien",
             Some("chapter"),
@@ -629,16 +1143,228 @@ mod tests {
             20,
             0,
         );
-        assert_eq!(
-            q["query"]["bool"]["must"][0]["multi_match"]["fuzziness"],
-            "AUTO"
-        );
-        assert_eq!(q["query"]["bool"]["filter"][0]["term"]["kind"], "chapter");
-        assert_eq!(
-            q["query"]["bool"]["filter"][1]["term"]["subject_slug"],
-            "biologie"
-        );
+        let bool_query = &q["query"]["function_score"]["query"]["bool"];
+        let mm = &bool_query["must"][0]["multi_match"];
+        assert_eq!(mm["fuzziness"], "AUTO");
+        assert_eq!(mm["prefix_length"], 2);
+        assert_eq!(mm["operator"], "or");
+        // Single-term queries still require one matching term.
+        assert_eq!(mm["minimum_should_match"], 1);
+        // Kind is a post_filter so aggregations count all kinds for the subject.
+        assert!(bool_query["filter"].as_array().unwrap().len() == 1);
+        assert_eq!(bool_query["filter"][0]["term"]["subject_slug"], "biologie");
+        assert_eq!(q["post_filter"]["term"]["kind"], "chapter");
         assert_eq!(q["highlight"]["encoder"], "html");
+        assert_eq!(q["highlight"]["pre_tags"][0], "<mark>");
+        assert_eq!(q["highlight"]["post_tags"][0], "</mark>");
+        assert_eq!(q["highlight"]["fields"]["body"]["number_of_fragments"], 2);
+        assert_eq!(q["highlight"]["fields"]["body"]["fragment_size"], 150);
+        assert_eq!(q["aggs"]["kinds"]["terms"]["field"], "kind");
+        assert_eq!(q["aggs"]["subjects"]["terms"]["field"], "subject_slug");
+        assert_eq!(q["track_total_hits"], true);
+    }
+
+    #[test]
+    fn query_boosts_exact_phrases_terms_and_kind_preference() {
+        let q = OpenSearchClient::build_search_query("Kettenregel", None, None, 20, 0);
+        let bool_query = &q["query"]["function_score"]["query"]["bool"];
+        let should = bool_query["should"].as_array().unwrap();
+        assert_eq!(
+            should.len(),
+            4,
+            "single-term queries skip the all-terms bonus"
+        );
+
+        let title_phrase = should
+            .iter()
+            .find(|c| c.get("match_phrase").and_then(|m| m.get("title")).is_some())
+            .expect("title phrase boost");
+        assert_eq!(title_phrase["match_phrase"]["title"]["boost"], 8.0);
+        assert_eq!(
+            title_phrase["match_phrase"]["title"]["query"],
+            "Kettenregel"
+        );
+
+        let body_phrase = should
+            .iter()
+            .find(|c| c.get("match_phrase").and_then(|m| m.get("body")).is_some())
+            .expect("body phrase boost");
+        assert_eq!(body_phrase["match_phrase"]["body"]["boost"], 3.0);
+
+        let title_exact = should
+            .iter()
+            .find(|c| c.get("match").and_then(|m| m.get("title")).is_some())
+            .expect("title exact-term boost");
+        assert_eq!(title_exact["match"]["title"]["fuzziness"], 0);
+        assert_eq!(title_exact["match"]["title"]["boost"], 6.0);
+
+        let tags_exact = should
+            .iter()
+            .find(|c| c.get("match").and_then(|m| m.get("tags")).is_some())
+            .expect("tags exact-term boost");
+        assert_eq!(tags_exact["match"]["tags"]["fuzziness"], 0);
+        assert_eq!(tags_exact["match"]["tags"]["boost"], 3.0);
+
+        let functions = q["query"]["function_score"]["functions"]
+            .as_array()
+            .unwrap();
+        // Catch-all base weight prevents unboosted kinds from multiplying to 0.
+        assert_eq!(functions.len(), 4);
+        assert_eq!(functions[0]["weight"], 1.0);
+        assert!(functions[0].get("filter").is_none());
+        let chapter_fn = functions
+            .iter()
+            .find(|f| {
+                f["filter"]["terms"]["kind"]
+                    .as_array()
+                    .map(|k| k.iter().any(|v| v == "chapter") && k.iter().any(|v| v == "probetest"))
+                    .unwrap_or(false)
+            })
+            .expect("chapter/probetest preference");
+        assert_eq!(chapter_fn["weight"].as_f64(), Some(0.3));
+        let podcast_fn = functions
+            .iter()
+            .find(|f| f["filter"]["term"]["kind"] == "podcast")
+            .expect("podcast preference");
+        assert_eq!(podcast_fn["weight"].as_f64(), Some(0.2));
+        assert_eq!(q["query"]["function_score"]["score_mode"], "sum");
+        assert_eq!(q["query"]["function_score"]["boost_mode"], "multiply");
+    }
+
+    #[test]
+    fn multi_word_query_requires_majority_and_rewards_all_terms() {
+        assert_eq!(min_terms_to_match("Photosynthese"), 1);
+        assert_eq!(min_terms_to_match("Kettenregel Ableitung"), 2);
+        assert_eq!(min_terms_to_match("Bundesverfassung von 1848"), 3);
+        assert_eq!(min_terms_to_match("Satz des Pythagoras im Dreieck"), 4);
+        assert_eq!(min_terms_to_match("a b c d"), 3);
+        assert_eq!(min_terms_to_match("a b c d e"), 4);
+
+        let q = OpenSearchClient::build_search_query("Bundesverfassung 1848", None, None, 20, 0);
+        let bool_query = &q["query"]["function_score"]["query"]["bool"];
+        assert_eq!(
+            bool_query["must"][0]["multi_match"]["minimum_should_match"],
+            2
+        );
+        let should = bool_query["should"].as_array().unwrap();
+        assert_eq!(should.len(), 5);
+        let all_terms = should
+            .iter()
+            .find(|c| c.get("multi_match").is_some())
+            .expect("all-terms multi_match bonus");
+        assert_eq!(all_terms["multi_match"]["operator"], "and");
+        assert_eq!(all_terms["multi_match"]["boost"], 5.0);
+        // No kind filter -> no post_filter key.
+        assert!(q.get("post_filter").is_none());
+    }
+
+    #[test]
+    fn parse_search_facets_reads_buckets_and_tolerates_missing_aggs() {
+        let json = json!({
+            "aggregations": {
+                "kinds": { "buckets": [
+                    { "key": "chapter", "doc_count": 4 },
+                    { "key": "transcript", "doc_count": 101 }
+                ]},
+                "subjects": { "buckets": [
+                    { "key": "biologie", "doc_count": 105 }
+                ]}
+            }
+        });
+        let facets = parse_search_facets(&json);
+        assert_eq!(facets.kinds.get("chapter"), Some(&4));
+        assert_eq!(facets.kinds.get("transcript"), Some(&101));
+        assert_eq!(facets.subjects.get("biologie"), Some(&105));
+        assert!(!facets.is_empty());
+
+        let empty = parse_search_facets(&json!({ "hits": { "total": { "value": 0 } } }));
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn highlight_snippet_joins_two_fragments_and_cleans_latex() {
+        let snippet = build_highlight_snippet(
+            &[
+                r#"Die <mark>Photosynthese</mark> nutzt $CO_2$ und \alpha"#.to_string(),
+                r#"In den <mark>Chloroplasten</mark> läuft $\frac{x}{2}$ ab"#.to_string(),
+            ],
+            None,
+            "Quelltext",
+            "Photosynthese",
+        );
+        assert!(snippet.contains("<mark>Photosynthese</mark>"));
+        assert!(snippet.contains(" … "));
+        assert!(snippet.contains("<mark>Chloroplasten</mark>"));
+        assert!(snippet.contains("x/2"));
+        assert!(!snippet.contains('\\'));
+        assert!(!snippet.contains('$'));
+    }
+
+    #[test]
+    fn highlight_snippet_avoids_title_duplicates_and_falls_back_to_body() {
+        // Body highlight equals the cleaned title -> fall back to source body preview.
+        let dup = build_highlight_snippet(
+            &["<mark>Photosynthese</mark>".to_string()],
+            None,
+            "Die Photosynthese läuft in den Chloroplasten ab und erzeugt Glukose.",
+            "Photosynthese",
+        );
+        assert_eq!(
+            dup,
+            "Die Photosynthese läuft in den Chloroplasten ab und erzeugt Glukose."
+        );
+
+        // Title-only highlight repeating the full title -> body preview, not title.
+        let title_dup = build_highlight_snippet(
+            &[],
+            Some("**Photosynthese**".to_string()),
+            "Zellatmung und Gärung im Vergleich.",
+            "Photosynthese",
+        );
+        assert_eq!(title_dup, "Zellatmung und Gärung im Vergleich.");
+
+        // Full-title highlight (OpenSearch returns the whole title field) also falls back.
+        let partial = build_highlight_snippet(
+            &[],
+            Some("Was ist <mark>Photosynthese</mark>?".to_string()),
+            "Zellatmung und Gärung im Vergleich.",
+            "Was ist Photosynthese?",
+        );
+        assert_eq!(partial, "Zellatmung und Gärung im Vergleich.");
+
+        // A title highlight that is not the full title is kept (e.g. a title fragment).
+        let kept = build_highlight_snippet(
+            &[],
+            Some("<mark>Photosynthese</mark>".to_string()),
+            "Zellatmung und Gärung im Vergleich.",
+            "Was ist Photosynthese?",
+        );
+        assert_eq!(kept, "<mark>Photosynthese</mark>");
+
+        // Source body is truncated to a word boundary.
+        let fallback = build_highlight_snippet(
+            &[],
+            Some("Photosynthese".to_string()),
+            &"Wort ".repeat(100),
+            "Photosynthese",
+        );
+        assert!(fallback.ends_with('…'));
+        assert!(fallback.chars().count() <= 222);
+
+        // Source body is sanitized as well.
+        let unsafe_preview = build_highlight_snippet(
+            &[],
+            Some("Photosynthese".to_string()),
+            "<script>alert(1)</script> Photosynthese im Blatt",
+            "Photosynthese",
+        );
+        assert!(!unsafe_preview.contains("<script>"));
+        assert!(unsafe_preview.contains("&lt;script&gt;"));
+
+        // Nothing to show -> empty string instead of repeating the title.
+        let empty =
+            build_highlight_snippet(&[], Some("Photosynthese".to_string()), "", "Photosynthese");
+        assert_eq!(empty, "");
     }
 
     #[tokio::test]
@@ -784,13 +1510,294 @@ mod tests {
         assert!(ndjson.contains("Hallo ATP Welt"));
         assert!(ndjson.contains("Grafik_Bio_Zelle.png"));
 
-        let (total, hits) = client
+        let outcome = client
             .search("Mitohondrien", Some("chapter"), Some("biologie"), 10, 0)
             .await
             .unwrap();
-        assert_eq!(total, 1);
-        assert_eq!(hits[0].slug, "01_Zellbiologie_und_Biomembranen");
-        assert!(hits[0].snippet.contains("<mark>Mitochondrien</mark>"));
-        assert!(!hits[0].snippet.contains("<b>"));
+        assert_eq!(outcome.total, 1);
+        assert_eq!(outcome.hits[0].slug, "01_Zellbiologie_und_Biomembranen");
+        assert!(outcome.hits[0]
+            .snippet
+            .contains("<mark>Mitochondrien</mark>"));
+        assert!(!outcome.hits[0].snippet.contains("<b>"));
+        // The mock returns no aggregations -> facets stay empty (API omits them).
+        assert!(outcome.facets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn search_cleans_titles_joins_fragments_and_collapses_transcript_hits_against_mock() {
+        let app = Router::new().route(
+            "/passerelle_content/_search",
+            post(|| async {
+                Json(json!({
+                    "hits": {
+                        "total": { "value": 3 },
+                        "hits": [
+                            {
+                                "_score": 9.0,
+                                "_source": {
+                                    "kind": "transcript",
+                                    "slug": "EP01_Test",
+                                    "subject_slug": "biologie",
+                                    "title": "EP01 — Zelle (LINA)"
+                                },
+                                "highlight": {
+                                    "body": [
+                                        "<mark>Photosynthese</mark> erster Treffer",
+                                        "In den Chloroplasten läuft $\\frac{x}{2}$ ab"
+                                    ]
+                                }
+                            },
+                            {
+                                "_score": 8.0,
+                                "_source": {
+                                    "kind": "flashcard",
+                                    "slug": "01_Zelle",
+                                    "subject_slug": "biologie",
+                                    "title": "**Was ist Photosynthese?**"
+                                },
+                                "highlight": {
+                                    "title": ["Was ist <mark>Photosynthese</mark>?"]
+                                }
+                            },
+                            {
+                                "_score": 7.0,
+                                "_source": {
+                                    "kind": "transcript",
+                                    "slug": "EP01_Test",
+                                    "subject_slug": "biologie",
+                                    "title": "EP01 — Zelle (ALEX)"
+                                },
+                                "highlight": {
+                                    "body": ["<mark>Photosynthese</mark> zweiter Treffer"]
+                                }
+                            }
+                        ]
+                    }
+                }))
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = OpenSearchClient::new(OpenSearchConfig {
+            url: format!("http://{addr}"),
+            username: None,
+            password: None,
+            ca_cert_path: None,
+        })
+        .unwrap();
+
+        let outcome = client
+            .search("Photosynthese", None, None, 10, 0)
+            .await
+            .unwrap();
+        // total is OpenSearch's raw matching-document count (2 transcript turns + 1 flashcard).
+        assert_eq!(outcome.total, 3);
+        assert_eq!(outcome.hits.len(), 2);
+        assert_eq!(outcome.hits[0].kind, "transcript");
+        assert_eq!(outcome.hits[0].slug, "EP01_Test");
+        assert_eq!(outcome.hits[0].group_count, Some(2));
+        assert!(outcome.hits[0]
+            .snippet
+            .contains("<mark>Photosynthese</mark>"));
+        assert!(
+            outcome.hits[0].snippet.contains(" … "),
+            "got: {}",
+            outcome.hits[0].snippet
+        );
+        assert!(outcome.hits[0].snippet.contains("x/2"));
+        assert!(!outcome.hits[0].snippet.contains('\\'));
+        assert_eq!(outcome.hits[1].kind, "flashcard");
+        assert_eq!(outcome.hits[1].title, "Was ist Photosynthese?");
+        // Title-only highlight equals the title and no source body exists -> empty snippet.
+        assert_eq!(outcome.hits[1].snippet, "");
+    }
+
+    #[tokio::test]
+    async fn search_returns_raw_total_and_facets_with_kind_post_filter() {
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let store = captured.clone();
+        let app =
+            Router::new()
+                .route(
+                    "/passerelle_content/_search",
+                    post(
+                        move |State(store): State<Arc<Mutex<Vec<Value>>>>,
+                              Json(body): Json<Value>| async move {
+                            store.lock().unwrap().push(body);
+                            Json(json!({
+                                "hits": {
+                                    "total": { "value": 105 },
+                                    "hits": [
+                                        {
+                                            "_score": 12.0,
+                                            "_source": {
+                                                "kind": "chapter",
+                                                "slug": "03_Biologie_Photosynthese",
+                                                "subject_slug": "biologie",
+                                                "title": "Photosynthese",
+                                                "body": "Die Photosynthese in Pflanzen"
+                                            },
+                                            "highlight": {
+                                                "body": ["<mark>Photosynthese</mark> in Pflanzen"]
+                                            }
+                                        },
+                                        {
+                                            "_score": 11.0,
+                                            "_source": {
+                                                "kind": "chapter",
+                                                "slug": "02_Zellatmung",
+                                                "subject_slug": "biologie",
+                                                "title": "Zellatmung",
+                                                "body": "Vergleich mit Photosynthese"
+                                            },
+                                            "highlight": {
+                                                "body": ["Vergleich mit <mark>Photosynthese</mark>"]
+                                            }
+                                        }
+                                    ]
+                                },
+                                "aggregations": {
+                                    "kinds": { "buckets": [
+                                        { "key": "chapter", "doc_count": 4 },
+                                        { "key": "transcript", "doc_count": 70 },
+                                        { "key": "exercise", "doc_count": 20 },
+                                        { "key": "flashcard", "doc_count": 11 }
+                                    ]},
+                                    "subjects": { "buckets": [
+                                        { "key": "biologie", "doc_count": 105 }
+                                    ]}
+                                }
+                            }))
+                        },
+                    ),
+                )
+                .with_state(store);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = OpenSearchClient::new(OpenSearchConfig {
+            url: format!("http://{addr}"),
+            username: None,
+            password: None,
+            ca_cert_path: None,
+        })
+        .unwrap();
+
+        let outcome = client
+            .search("Photosynthese", Some("chapter"), Some("biologie"), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.total, 105,
+            "raw total is preserved, not the page length"
+        );
+        assert_eq!(outcome.hits.len(), 2);
+        assert_eq!(outcome.facets.kinds.get("chapter"), Some(&4));
+        assert_eq!(outcome.facets.kinds.get("transcript"), Some(&70));
+        assert_eq!(outcome.facets.kinds.get("flashcard"), Some(&11));
+        assert_eq!(outcome.facets.subjects.get("biologie"), Some(&105));
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 1, "short page stops the over-fetch loop");
+        let body = &requests[0];
+        assert_eq!(body["post_filter"]["term"]["kind"], "chapter");
+        assert_eq!(
+            body["query"]["function_score"]["query"]["bool"]["filter"][0]["term"]["subject_slug"],
+            "biologie"
+        );
+        assert_eq!(body["aggs"]["kinds"]["terms"]["field"], "kind");
+        assert_eq!(body["aggs"]["subjects"]["terms"]["field"], "subject_slug");
+        assert_eq!(body["size"], 100);
+    }
+
+    #[tokio::test]
+    async fn multi_word_search_relaxes_minimum_should_match_when_strict_pass_is_empty() {
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let store = captured.clone();
+        let app = Router::new().route(
+            "/passerelle_content/_search",
+            post(
+                move |State(store): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
+                    let min = body["query"]["function_score"]["query"]["bool"]["must"][0]
+                        ["multi_match"]["minimum_should_match"]
+                        .as_u64()
+                        .unwrap_or(0);
+                    store.lock().unwrap().push(body);
+                    if min > 1 {
+                        return Json(json!({
+                            "hits": { "total": { "value": 0 }, "hits": [] },
+                            "aggregations": { "kinds": { "buckets": [] }, "subjects": { "buckets": [] } }
+                        }));
+                    }
+                    Json(json!({
+                        "hits": {
+                            "total": { "value": 5 },
+                            "hits": [{
+                                "_score": 3.0,
+                                "_source": {
+                                    "kind": "podcast",
+                                    "slug": "EP05_Verfassung",
+                                    "subject_slug": "geschichte",
+                                    "title": "Bundesverfassung 1848",
+                                    "body": "Die Bundesverfassung von 1848"
+                                },
+                                "highlight": {
+                                    "body": ["Die <mark>Bundesverfassung</mark> von 1848"]
+                                }
+                            }]
+                        },
+                        "aggregations": {
+                            "kinds": { "buckets": [{ "key": "podcast", "doc_count": 5 }] },
+                            "subjects": { "buckets": [{ "key": "geschichte", "doc_count": 5 }] }
+                        }
+                    }))
+                },
+            ),
+        )
+        .with_state(store);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = OpenSearchClient::new(OpenSearchConfig {
+            url: format!("http://{addr}"),
+            username: None,
+            password: None,
+            ca_cert_path: None,
+        })
+        .unwrap();
+
+        let outcome = client
+            .search("Bundesverfassung 1848", None, None, 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(outcome.total, 5);
+        assert_eq!(outcome.facets.kinds.get("podcast"), Some(&5));
+        assert_eq!(outcome.hits.len(), 1);
+        assert_eq!(outcome.hits[0].slug, "EP05_Verfassung");
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2, "strict pass + one relaxed retry");
+        let strict_min = requests[0]["query"]["function_score"]["query"]["bool"]["must"][0]
+            ["multi_match"]["minimum_should_match"]
+            .as_u64();
+        let relaxed_min = requests[1]["query"]["function_score"]["query"]["bool"]["must"][0]
+            ["multi_match"]["minimum_should_match"]
+            .as_u64();
+        assert_eq!(strict_min, Some(2));
+        assert_eq!(relaxed_min, Some(1));
     }
 }

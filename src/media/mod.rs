@@ -1,3 +1,5 @@
+pub mod crypto;
+pub mod encrypted;
 pub mod s3;
 
 use crate::error::{AppError, AppResult};
@@ -10,6 +12,8 @@ use std::sync::OnceLock;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
+pub use crypto::{MediaEncryptionKey, DEFAULT_CHUNK_SIZE, HEADER_LEN, MAGIC};
+pub use encrypted::EncryptedMediaStore;
 pub use s3::{S3Config, S3MediaStore};
 
 static FILENAME_RE: OnceLock<Regex> = OnceLock::new();
@@ -163,6 +167,16 @@ pub struct MediaStream {
     pub content_range: Option<String>,
 }
 
+/// Result of migrating one legacy plaintext object to chunked-AEAD encryption at rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncryptObjectOutcome {
+    AlreadyEncrypted,
+    Encrypted {
+        plaintext_bytes: u64,
+        ciphertext_bytes: u64,
+    },
+}
+
 /// Abstract media storage backend (SeaweedFS S3 in stateless production, local filesystem fallback).
 #[async_trait]
 pub trait MediaStore: Send + Sync {
@@ -175,6 +189,19 @@ pub trait MediaStore: Send + Sync {
         rel_path: &str,
         range_header: Option<&str>,
     ) -> AppResult<MediaStream>;
+
+    /// Whether this store encrypts media at rest.
+    fn encryption_at_rest_enabled(&self) -> bool {
+        false
+    }
+
+    /// Encrypt one existing object in place if it is still legacy plaintext.
+    /// Stores without encryption at rest return `Conflict`.
+    async fn encrypt_plaintext_object(&self, _rel_path: &str) -> AppResult<EncryptObjectOutcome> {
+        Err(AppError::Conflict(
+            "media encryption at rest is not enabled".into(),
+        ))
+    }
 }
 
 #[derive(Clone)]

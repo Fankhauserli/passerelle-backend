@@ -229,7 +229,8 @@ async fn put_study_prefs(
 }
 
 // ---------------------------------------------------------------------------
-// Guided Today Plan + Gamification Snapshot (strictly read-only GET!)
+// Guided Today Plan + Gamification Snapshot (no user/content DB writes on GET; the
+// middleware's throttled session-activity touch ≤1 per 5 minutes is the only write on reads)
 // ---------------------------------------------------------------------------
 
 async fn get_guided_today(

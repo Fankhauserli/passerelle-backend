@@ -51,7 +51,8 @@ impl FromRequestParts<AppState> for RequireUser {
                 return Err(AppError::Forbidden("missing required project role".into()));
             }
 
-            // Read-only GET requests must NEVER write to DB (#31/#76 item #7).
+            // Read-only GET requests must NEVER write user/content rows to DB (#31/#76 item #7);
+            // bearer tokens are stateless and carry no session to touch.
             let user_id = if is_mutating_method(&parts.method) {
                 upsert_user(
                     &state.pool,
@@ -80,19 +81,26 @@ impl FromRequestParts<AppState> for RequireUser {
             let Some(cookie_token) = extract_session_cookie(&parts.headers, &state.config) else {
                 return Err(AppError::Unauthorized("authentication required".into()));
             };
-            let Some(user) = lookup_session(&state.pool, &cookie_token).await? else {
+            let Some((user, last_seen_at)) = lookup_session(&state.pool, &cookie_token).await?
+            else {
                 return Err(AppError::Unauthorized("invalid or expired session".into()));
             };
 
             // CSRF guard on ALL mutating cookie-authenticated requests.
-            // Sessions enforce a 7d sliding idle TTL and a 14d absolute TTL in `lookup_session`;
-            // `touch_session` refreshes `last_seen_at` at most once per 5 minutes, so active
-            // readers never expire while GET endpoints stay free of user/content writes.
+            // Sessions enforce a 7d sliding idle TTL and a 14d absolute TTL in `lookup_session`.
+            // GET endpoints perform no user/content DB writes; the only DB write on reads is
+            // the throttled session-activity touch (≤1 per 5 minutes per session, scheduled off
+            // the request path) so active readers never expire.
             if is_mutating_method(&parts.method) {
                 check_csrf(&parts.headers, &state.config)?;
             }
             if let Some(sid) = user.session_id {
-                crate::auth::session::touch_session(&state.pool, sid).await;
+                if crate::auth::session::session_needs_touch(last_seen_at, chrono::Utc::now()) {
+                    let pool = state.pool.clone();
+                    tokio::spawn(async move {
+                        crate::auth::session::touch_session(&pool, sid).await;
+                    });
+                }
             }
 
             if state.config.require_project_role

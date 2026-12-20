@@ -1,3 +1,4 @@
+use crate::media::MediaEncryptionKey;
 use anyhow::{bail, Context, Result};
 use std::env;
 use std::path::PathBuf;
@@ -5,6 +6,7 @@ use std::path::PathBuf;
 pub const MIN_SYNC_TOKEN_LEN: usize = 32;
 pub const DEFAULT_PORT: u16 = 8080;
 pub const DEFAULT_METRICS_PORT: u16 = 9090;
+pub const MEDIA_ENCRYPTION_KEY_ENV: &str = "MEDIA_ENCRYPTION_KEY";
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -38,6 +40,8 @@ pub struct Config {
     pub s3_access_key_id: Option<String>,
     pub s3_secret_access_key: Option<String>,
     pub s3_force_path_style: bool,
+    /// Required (32-byte key, 64 hex chars) when S3 storage is configured; optional for local dev.
+    pub media_encryption_key: Option<MediaEncryptionKey>,
     pub valkey_url: Option<String>,
     pub valkey_addrs: Option<String>,
     pub valkey_password: Option<String>,
@@ -169,6 +173,14 @@ impl Config {
             .ok()
             .filter(|v| !v.is_empty());
         let s3_force_path_style = parse_bool_env("S3_FORCE_PATH_STYLE", true);
+        // Fail closed whenever any S3 setting is present: S3 media must be encrypted at rest.
+        let s3_configured = s3_endpoint.is_some()
+            || s3_bucket.is_some()
+            || s3_access_key_id.is_some()
+            || s3_secret_access_key.is_some();
+        let media_key_raw = env::var(MEDIA_ENCRYPTION_KEY_ENV).ok();
+        let media_encryption_key =
+            resolve_media_encryption_key(s3_configured, media_key_raw.as_deref())?;
 
         let valkey_url = env::var("VALKEY_URL")
             .ok()
@@ -211,10 +223,30 @@ impl Config {
             s3_access_key_id,
             s3_secret_access_key,
             s3_force_path_style,
+            media_encryption_key,
             valkey_url,
             valkey_addrs,
             valkey_password,
         })
+    }
+
+    /// True when any S3 setting is present. Used for fail-closed encryption-key validation;
+    /// the S3 store itself is selected only when endpoint + bucket + credentials are all set.
+    pub fn s3_configured(&self) -> bool {
+        self.s3_endpoint.is_some()
+            || self.s3_bucket.is_some()
+            || self.s3_access_key_id.is_some()
+            || self.s3_secret_access_key.is_some()
+    }
+
+    /// Fail closed: S3 media storage requires an encryption-at-rest key.
+    pub fn validate(&self) -> Result<()> {
+        if self.s3_configured() && self.media_encryption_key.is_none() {
+            bail!(
+                "{MEDIA_ENCRYPTION_KEY_ENV} must be set (64 hex characters / 32 bytes) when S3 media storage is configured"
+            );
+        }
+        Ok(())
     }
 
     pub fn oidc_state_cookie_name(&self) -> &'static str {
@@ -262,6 +294,34 @@ fn parse_bool_env(key: &str, default: bool) -> bool {
     }
 }
 
+/// Parse and validate `MEDIA_ENCRYPTION_KEY` (64 hex chars / 32 bytes).
+///
+/// * Key set (non-empty): must be valid 32-byte hex, otherwise startup fails.
+/// * Key unset/empty + S3 configured: fail closed (startup error).
+/// * Key unset/empty + local store: encryption disabled (plaintext local dev is allowed).
+pub fn resolve_media_encryption_key(
+    s3_configured: bool,
+    raw_env_value: Option<&str>,
+) -> Result<Option<MediaEncryptionKey>> {
+    let candidate = raw_env_value.map(str::trim).filter(|v| !v.is_empty());
+    match candidate {
+        Some(raw) => {
+            let key = MediaEncryptionKey::from_hex(raw).with_context(|| {
+                format!("{MEDIA_ENCRYPTION_KEY_ENV} must be 64 hex characters (32 bytes)")
+            })?;
+            Ok(Some(key))
+        }
+        None => {
+            if s3_configured {
+                bail!(
+                    "{MEDIA_ENCRYPTION_KEY_ENV} must be set (64 hex characters / 32 bytes) when S3 media storage is configured"
+                );
+            }
+            Ok(None)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,6 +361,7 @@ mod tests {
             s3_access_key_id: None,
             s3_secret_access_key: None,
             s3_force_path_style: true,
+            media_encryption_key: None,
             valkey_url: None,
             valkey_addrs: None,
             valkey_password: None,
@@ -323,5 +384,66 @@ mod tests {
         assert!(cfg.is_allowed_origin("capacitor://localhost"));
         assert!(!cfg.is_allowed_origin("https://evil.example"));
         assert!(!cfg.is_allowed_origin("https://passerelle.voyagera.ch.evil.example"));
+    }
+
+    #[test]
+    fn media_encryption_key_env_parsing_accepts_only_32_byte_hex() {
+        let valid = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+        let parsed = resolve_media_encryption_key(true, Some(valid))
+            .unwrap()
+            .expect("valid key");
+        assert_eq!(parsed.as_bytes().len(), 32);
+        // whitespace trimmed
+        assert!(
+            resolve_media_encryption_key(false, Some(&format!("  {valid}\n")))
+                .unwrap()
+                .is_some()
+        );
+
+        // S3 configured: missing/empty/invalid all fail closed
+        assert!(resolve_media_encryption_key(true, None).is_err());
+        assert!(resolve_media_encryption_key(true, Some("")).is_err());
+        assert!(resolve_media_encryption_key(true, Some("   ")).is_err());
+        assert!(resolve_media_encryption_key(true, Some(&"a".repeat(63))).is_err());
+        assert!(resolve_media_encryption_key(true, Some(&"a".repeat(66))).is_err());
+        assert!(resolve_media_encryption_key(true, Some(&"g".repeat(64))).is_err());
+
+        // Local non-S3: key optional, but an explicitly invalid key still fails
+        assert!(resolve_media_encryption_key(false, None).unwrap().is_none());
+        assert!(resolve_media_encryption_key(false, Some(""))
+            .unwrap()
+            .is_none());
+        assert!(resolve_media_encryption_key(false, Some(valid))
+            .unwrap()
+            .is_some());
+        assert!(resolve_media_encryption_key(false, Some("not-a-key")).is_err());
+    }
+
+    #[test]
+    fn config_validation_fails_closed_when_s3_without_key() {
+        let mut cfg = test_config();
+        assert!(!cfg.s3_configured());
+        assert!(cfg.validate().is_ok());
+
+        cfg.s3_endpoint = Some("http://seaweedfs:8333".into());
+        cfg.s3_bucket = Some("passerelle-media".into());
+        cfg.s3_access_key_id = Some("ak".into());
+        cfg.s3_secret_access_key = Some("sk".into());
+        assert!(cfg.s3_configured());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains(MEDIA_ENCRYPTION_KEY_ENV));
+
+        cfg.media_encryption_key = Some(MediaEncryptionKey::from_hex(&"ab".repeat(32)).unwrap());
+        assert!(cfg.validate().is_ok());
+
+        // Partial S3 config still requires the key fail-closed
+        let mut partial = test_config();
+        partial.s3_endpoint = Some("http://seaweedfs:8333".into());
+        assert!(partial.s3_configured());
+        assert!(partial.validate().is_err());
+        partial.media_encryption_key =
+            Some(MediaEncryptionKey::from_hex(&"ab".repeat(32)).unwrap());
+        assert!(partial.validate().is_ok());
     }
 }

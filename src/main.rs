@@ -5,7 +5,9 @@ use passerelle_backend::config::Config;
 use passerelle_backend::db::{connect_pool, prune_expired_auth_rows, run_migrations};
 use passerelle_backend::http::health_routes::metrics_router;
 use passerelle_backend::http::security::RateLimiter;
-use passerelle_backend::media::{LocalMediaStore, MediaStore, S3Config, S3MediaStore};
+use passerelle_backend::media::{
+    EncryptedMediaStore, LocalMediaStore, MediaStore, S3Config, S3MediaStore,
+};
 use passerelle_backend::search::opensearch::{OpenSearchClient, OpenSearchConfig};
 use passerelle_backend::{build_app, AppState};
 use std::net::SocketAddr;
@@ -25,6 +27,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = Arc::new(Config::from_env()?);
+    config.validate()?;
     let pool = connect_pool(&config.db_conn_string).await?;
     run_migrations(&pool).await?;
 
@@ -34,7 +37,7 @@ async fn main() -> anyhow::Result<()> {
         let _ = tokio::fs::create_dir_all(config.media_root.join("diagrams")).await;
     }
 
-    let media_store: Arc<dyn MediaStore> = match (
+    let base_media_store: Arc<dyn MediaStore> = match (
         config.s3_endpoint.as_ref(),
         config.s3_bucket.as_ref(),
         config.s3_access_key_id.as_ref(),
@@ -55,6 +58,25 @@ async fn main() -> anyhow::Result<()> {
         _ => {
             tracing::info!(root = %config.media_root.display(), "using local filesystem MediaStore");
             Arc::new(LocalMediaStore::new(config.media_root.clone()))
+        }
+    };
+
+    // All media reads/writes go through this store; with S3 the key is mandatory
+    // (enforced by Config::validate) so objects are always encrypted at rest.
+    let media_store: Arc<dyn MediaStore> = match config.media_encryption_key {
+        Some(key) => {
+            let encrypted = EncryptedMediaStore::new(base_media_store, key);
+            tracing::info!(
+                backend = encrypted.backend_name(),
+                "chunked AEAD media encryption at rest enabled"
+            );
+            Arc::new(encrypted)
+        }
+        None => {
+            tracing::warn!(
+                "MEDIA_ENCRYPTION_KEY unset and S3 not configured; local media stays plaintext"
+            );
+            base_media_store
         }
     };
 

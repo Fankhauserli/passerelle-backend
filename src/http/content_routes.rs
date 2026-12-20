@@ -1193,23 +1193,35 @@ async fn search(
     let mut results: Vec<Value> = Vec::new();
     let mut engine: &'static str = "postgres";
     let mut used_opensearch = false;
+    // OpenSearch reports a real raw matching-document count and kind/subject facets.
+    let mut opensearch_total: Option<usize> = None;
+    let mut opensearch_facets: Option<crate::search::opensearch::SearchFacets> = None;
+    let mut note_count: usize = 0;
 
     // 1. Try OpenSearch for shared curriculum content (strictly never stores user notes/errors!)
     if kind_filter != Some("note") {
         if let Some(os) = state.opensearch.as_ref() {
             match os.search(raw_q, kind_filter, subject, limit, offset).await {
-                Ok((_total, hits)) => {
+                Ok(outcome) => {
                     used_opensearch = true;
                     engine = "opensearch";
-                    for h in hits {
-                        results.push(json!({
+                    opensearch_total = Some(outcome.total);
+                    if !outcome.facets.is_empty() {
+                        opensearch_facets = Some(outcome.facets);
+                    }
+                    for h in outcome.hits {
+                        let mut row = json!({
                             "kind": h.kind,
                             "slug": h.slug,
                             "title": h.title,
                             "subject_slug": h.subject_slug,
                             "snippet": h.snippet,
                             "rank": h.rank,
-                        }));
+                        });
+                        if let Some(group_count) = h.group_count {
+                            row["group_count"] = json!(group_count);
+                        }
+                        results.push(row);
                     }
                 }
                 Err(e) => {
@@ -1254,7 +1266,9 @@ async fn search(
                     "slug": r.get::<String, _>("slug"),
                     "title": r.get::<String, _>("title"),
                     "subject_slug": r.get::<Option<String>, _>("subject_slug"),
-                    "snippet": crate::search::opensearch::sanitize_highlight_snippet(&r.get::<String, _>("snippet")),
+                    "snippet": crate::search::opensearch::sanitize_highlight_snippet(
+                        &crate::search::opensearch::clean_snippet_text(&r.get::<String, _>("snippet")),
+                    ),
                     "rank": r.get::<f64, _>("rank"),
                 }));
             }
@@ -1341,22 +1355,39 @@ async fn search(
         .await?;
 
         for r in note_rows {
+            note_count += 1;
             results.push(json!({
                 "kind": "note",
                 "slug": r.get::<String, _>("document_slug"),
                 "title": format!("Notiz: {}", r.get::<String, _>("title")),
                 "subject_slug": r.get::<Option<String>, _>("subject_slug"),
-                "snippet": crate::search::opensearch::sanitize_highlight_snippet(&r.get::<String, _>("snippet")),
+                "snippet": crate::search::opensearch::sanitize_highlight_snippet(
+                    &crate::search::opensearch::clean_snippet_text(&r.get::<String, _>("snippet")),
+                ),
                 "rank": 0.5,
             }));
         }
     }
 
-    let total = results.len();
-    Ok(Json(json!({
+    // `total` semantics: with OpenSearch it is the real number of raw matching documents
+    // after filters (transcript turns count individually; collapsed rows in `results` carry
+    // `group_count`), plus personal notes which are never indexed. In the PostgreSQL
+    // fallback it remains the number of returned rows.
+    let total = match opensearch_total {
+        Some(os_total) => os_total + note_count,
+        None => results.len(),
+    };
+    let mut response = json!({
         "query": raw_q,
         "engine": engine,
         "total": total,
         "results": results,
-    })))
+    });
+    if let Some(facets) = opensearch_facets {
+        response["facets"] = json!({
+            "kinds": facets.kinds,
+            "subjects": facets.subjects,
+        });
+    }
+    Ok(Json(response))
 }

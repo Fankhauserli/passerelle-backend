@@ -251,7 +251,8 @@ async fn list_milestones(
     State(state): State<AppState>,
     RequireUser(user): RequireUser,
 ) -> AppResult<Json<Value>> {
-    // Strictly read-only GET: unmaterialized templates are unioned in memory without DB writes.
+    // No user/content DB writes on this GET: unmaterialized templates are unioned in memory;
+    // the middleware's throttled session-activity touch (≤1 per 5 minutes) is the only write on reads.
     let rows = sqlx::query(
         r#"
         SELECT id, milestone_key, title, target_label, due_date, completed, completed_at, sort_order

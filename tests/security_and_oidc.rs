@@ -136,6 +136,7 @@ fn make_config(issuer: &str) -> Arc<Config> {
         s3_access_key_id: None,
         s3_secret_access_key: None,
         s3_force_path_style: true,
+        media_encryption_key: None,
         valkey_url: None,
         valkey_addrs: None,
         valkey_password: None,
