@@ -1,25 +1,34 @@
 //! Transparent chunked-AEAD media-at-rest wrapper around any [`MediaStore`].
 //!
-//! Reads probe only the object header/size (a tiny Range GET), detect legacy plaintext
-//! objects by the absence of the `PSL1` magic and pass them through unchanged, and for
-//! encrypted objects map plaintext byte ranges onto the minimal set of encrypted
-//! chunks, decrypting/authenticating each chunk before exposing any plaintext.
+//! Reads probe only the object header/size (a tiny Range GET) and serve **only**
+//! authenticated `PSL2` v2 containers. Legacy plaintext objects and legacy `PSL1` v1
+//! containers fail closed (no raw storage passthrough, no v1 serving). The admin
+//! migration path (`migrate_object`) is the only code allowed to read v1 objects: it
+//! decrypts them through the crate-private `legacy_v1` helper and immediately
+//! re-encrypts them as `PSL2` v2.
+//!
+//! For `PSL2` objects the exact encrypted size is verified against the authenticated
+//! header (`HEADER_LEN + plaintext_len + 16 * chunk_count`) before any bytes are served;
+//! plaintext byte ranges are mapped onto the minimal set of encrypted chunks, which are
+//! authenticated/decrypted before exposing any plaintext.
 
 use crate::error::{AppError, AppResult};
 use crate::media::crypto::{
-    is_encrypted_magic, parse_header, EncryptedHeader, Layout, MediaCipher, MediaEncryptionKey,
-    DEFAULT_CHUNK_SIZE, HEADER_LEN, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, TAG_LEN,
+    is_encrypted_magic, legacy_v1, parse_header, EncryptedHeader, Layout, MediaCipher,
+    MediaEncryptionKey, DEFAULT_CHUNK_SIZE, HEADER_LEN, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, TAG_LEN,
 };
 use crate::media::{
-    parse_range_header, validate_storage_rel_path, ByteRange, EncryptObjectOutcome, MediaStore,
-    MediaStream,
+    parse_range_header, validate_storage_rel_path, ByteRange, EncryptObjectOutcome,
+    ExpectedPlaintext, MediaStore, MediaStream,
 };
 use anyhow::anyhow;
 use async_trait::async_trait;
 use axum::body::{to_bytes, Body, Bytes};
 use futures::StreamExt;
+use sha2::{Digest, Sha256};
 use std::io;
 use std::sync::Arc;
+use subtle::ConstantTimeEq;
 
 /// Maximum plaintext range size decrypted eagerly (so authentication failures surface
 /// as `get_object` errors). Larger ranges and full-file GETs stream chunk-by-chunk.
@@ -27,6 +36,10 @@ pub const EAGER_RANGE_LIMIT: u64 = 1024 * 1024;
 
 /// Maximum legacy plaintext object accepted by the migration helper (matches upload cap).
 pub const MAX_MIGRATION_PLAINTEXT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Upper bound for a legacy stored object read during migration (v1 ciphertext overhead
+/// plus header, with headroom for small legacy chunks).
+const MAX_MIGRATION_STORED_BYTES: u64 = MAX_MIGRATION_PLAINTEXT_BYTES + 2 * 1024 * 1024;
 
 /// Number of encrypted chunks fetched per Range GET while streaming.
 const STREAM_BATCH_CHUNKS: u64 = 4;
@@ -46,7 +59,7 @@ impl EncryptedMediaStore {
             .expect("default media chunk size is valid")
     }
 
-    /// Construct with an explicit chunk size (1 KiB..=16 MiB); primarily for tests.
+    /// Construct with an explicit chunk size (64 KiB..=2 MiB); primarily for tests.
     pub fn with_chunk_size(
         inner: Arc<dyn MediaStore>,
         key: MediaEncryptionKey,
@@ -99,6 +112,7 @@ impl EncryptedMediaStore {
                     is_partial: true,
                     content_length,
                     content_range: Some(content_range),
+                    total_length: layout.plaintext_len,
                 })
             }
             None => {
@@ -109,6 +123,7 @@ impl EncryptedMediaStore {
                         is_partial: false,
                         content_length: 0,
                         content_range: None,
+                        total_length: 0,
                     });
                 }
                 let range = ByteRange {
@@ -121,6 +136,7 @@ impl EncryptedMediaStore {
                     is_partial: false,
                     content_length,
                     content_range: None,
+                    total_length: layout.plaintext_len,
                 })
             }
         }
@@ -268,6 +284,64 @@ impl EncryptedMediaStore {
 
         Ok(Body::from_stream(stream))
     }
+
+    fn encrypt_v2(&self, rel_path: &str, plaintext: &[u8]) -> AppResult<(u64, Vec<u8>)> {
+        let encrypted = self
+            .cipher
+            .encrypt_object(rel_path, plaintext, self.chunk_size)
+            .map_err(|e| {
+                tracing::error!(%rel_path, error = %e, "media encryption failed during migration");
+                AppError::Internal(anyhow!("media encryption failed"))
+            })?;
+        let ciphertext_bytes = u64::try_from(encrypted.len())
+            .map_err(|_| AppError::Internal(anyhow!("encrypted media size overflow")))?;
+        Ok((ciphertext_bytes, encrypted))
+    }
+
+    async fn store_migrated_v2(
+        &self,
+        rel_path: &str,
+        plaintext: &[u8],
+        outcome_kind: MigratedKind,
+    ) -> AppResult<EncryptObjectOutcome> {
+        let (ciphertext_bytes, ciphertext) = self.encrypt_v2(rel_path, plaintext)?;
+        let plaintext_bytes = u64::try_from(plaintext.len())
+            .map_err(|_| AppError::Internal(anyhow!("media plaintext size overflow")))?;
+        self.inner
+            .put_object(rel_path, "application/octet-stream", &ciphertext)
+            .await?;
+        match outcome_kind {
+            MigratedKind::Plaintext => {
+                tracing::info!(
+                    %rel_path,
+                    plaintext_bytes,
+                    ciphertext_bytes,
+                    "encrypted legacy plaintext media object as PSL2 v2"
+                );
+                Ok(EncryptObjectOutcome::Encrypted {
+                    plaintext_bytes,
+                    ciphertext_bytes,
+                })
+            }
+            MigratedKind::LegacyV1 => {
+                tracing::info!(
+                    %rel_path,
+                    plaintext_bytes,
+                    ciphertext_bytes,
+                    "upgraded legacy PSL1 media object to PSL2 v2"
+                );
+                Ok(EncryptObjectOutcome::Upgraded {
+                    plaintext_bytes,
+                    ciphertext_bytes,
+                })
+            }
+        }
+    }
+}
+
+enum MigratedKind {
+    Plaintext,
+    LegacyV1,
 }
 
 #[async_trait]
@@ -295,6 +369,8 @@ impl MediaStore for EncryptedMediaStore {
             .await
     }
 
+    /// Strict fail-closed read path: only authenticated `PSL2` v2 objects are served.
+    /// Plaintext and legacy `PSL1` v1 objects are rejected until migrated.
     async fn get_object(
         &self,
         rel_path: &str,
@@ -303,119 +379,163 @@ impl MediaStore for EncryptedMediaStore {
         validate_storage_rel_path(rel_path)?;
         let probe = probe_object(self.inner.as_ref(), rel_path).await?;
 
-        if probe.total_len >= 4 && is_encrypted_magic(&probe.prefix) {
-            if probe.total_len < HEADER_LEN as u64 {
-                tracing::error!(
-                    %rel_path,
-                    total_len = probe.total_len,
-                    "truncated encrypted media header"
-                );
-                return Err(AppError::Internal(anyhow!(
-                    "encrypted media header truncated"
-                )));
-            }
-            let header = parse_header(&probe.prefix).map_err(|e| {
-                tracing::error!(%rel_path, error = %e, "invalid encrypted media header");
-                AppError::Internal(anyhow!("encrypted media header invalid"))
-            })?;
-            let layout = Layout::from_encrypted_size(probe.total_len, header).map_err(|e| {
+        if probe.total_len < HEADER_LEN as u64 || !is_encrypted_magic(&probe.prefix) {
+            let legacy_v1_object = legacy_v1::is_legacy_magic(&probe.prefix);
+            tracing::error!(
+                %rel_path,
+                total_len = probe.total_len,
+                legacy_v1 = legacy_v1_object,
+                "refusing to serve media object that is not a PSL2 v2 encrypted container"
+            );
+            return Err(AppError::Internal(anyhow!(
+                "media object is not encrypted in the supported PSL2 v2 format"
+            )));
+        }
+
+        let header = parse_header(&probe.prefix).map_err(|e| {
+            tracing::error!(%rel_path, error = %e, "invalid encrypted media header");
+            AppError::Internal(anyhow!("encrypted media header invalid"))
+        })?;
+        let layout =
+            Layout::from_header_and_encrypted_size(header, probe.total_len).map_err(|e| {
                 tracing::error!(
                     %rel_path,
                     total_len = probe.total_len,
                     error = %e,
-                    "invalid encrypted media layout"
+                    "invalid encrypted media layout (truncated or extended object)"
                 );
                 AppError::Internal(anyhow!("encrypted media layout invalid"))
             })?;
-            return self.serve_encrypted(rel_path, layout, range_header).await;
-        }
-
-        // Legacy plaintext object (existing S3 media or local dev files) or empty object:
-        // serve unchanged during/after migration.
-        tracing::warn!(
-            %rel_path,
-            size = probe.total_len,
-            "serving legacy plaintext media object; run media encryption migration"
-        );
-        metrics::counter!("media_legacy_plaintext_served_total").increment(1);
-        let stream = self.inner.get_object(rel_path, range_header).await?;
-        // Guard against a concurrent migration replacing the plaintext object between the
-        // probe and this fetch: an encrypted replacement always has a different total size.
-        let reported_total = stream
-            .content_range
-            .as_deref()
-            .and_then(parse_content_range)
-            .map(|(_, _, total)| total)
-            .or_else(|| (!stream.is_partial).then_some(stream.content_length));
-        match reported_total {
-            Some(total) if total == probe.total_len => Ok(stream),
-            Some(total) => {
-                tracing::warn!(
-                    %rel_path,
-                    probed = probe.total_len,
-                    fetched = total,
-                    "media object changed between probe and legacy fetch; refusing ciphertext"
-                );
-                Err(AppError::ServiceUnavailable(
-                    "media object changed during read; please retry".into(),
-                ))
-            }
-            None => Err(AppError::ServiceUnavailable(
-                "media store range response missing Content-Range".into(),
-            )),
-        }
+        self.serve_encrypted(rel_path, layout, range_header).await
     }
 
-    async fn encrypt_plaintext_object(&self, rel_path: &str) -> AppResult<EncryptObjectOutcome> {
+    /// Migration-only entry point: encrypt legacy plaintext objects to `PSL2` v2, upgrade
+    /// legacy `PSL1` v1 objects to `PSL2` v2, and skip objects already in `PSL2` v2.
+    ///
+    /// Plaintext recovered from storage is verified against `media_assets.byte_size` and
+    /// `media_assets.sha256_hex` (`expected`) before writing; mismatches fail without PUT.
+    async fn migrate_object(
+        &self,
+        rel_path: &str,
+        expected: &ExpectedPlaintext,
+    ) -> AppResult<EncryptObjectOutcome> {
         validate_storage_rel_path(rel_path)?;
         let probe = probe_object(self.inner.as_ref(), rel_path).await?;
+
         if probe.total_len >= 4 && is_encrypted_magic(&probe.prefix) {
-            validate_header_prefix(&probe.prefix, probe.total_len)?;
+            let layout = validate_header_prefix(&probe.prefix, probe.total_len)?;
+            verify_expected_length(rel_path, &layout, expected)?;
             return Ok(EncryptObjectOutcome::AlreadyEncrypted);
         }
 
-        let stream = self.inner.get_object(rel_path, None).await?;
-        let plaintext = read_body_bounded(stream.body, MAX_MIGRATION_PLAINTEXT_BYTES).await?;
-        if is_encrypted_magic(&plaintext) {
-            // Raced with another migration/upload: re-validate and skip.
-            if plaintext.len() < HEADER_LEN {
-                return Err(AppError::Internal(anyhow!(
-                    "encrypted media header truncated"
-                )));
+        if probe.total_len >= 4 && legacy_v1::is_legacy_magic(&probe.prefix) {
+            let raw =
+                read_object_bounded(self.inner.as_ref(), rel_path, MAX_MIGRATION_STORED_BYTES)
+                    .await?;
+            self.upgrade_legacy_v1_bytes(rel_path, &raw, expected).await
+        } else {
+            // Legacy plaintext object (including empty objects).
+            let plaintext =
+                read_object_bounded(self.inner.as_ref(), rel_path, MAX_MIGRATION_PLAINTEXT_BYTES)
+                    .await?;
+            // A writer external to the advisory-lock protocol could have replaced the
+            // object between probe and read; classify the actually read bytes.
+            if plaintext.len() >= 4 && is_encrypted_magic(&plaintext) {
+                if plaintext.len() < HEADER_LEN {
+                    return Err(AppError::Internal(anyhow!(
+                        "encrypted media header truncated"
+                    )));
+                }
+                let layout =
+                    validate_header_prefix(&plaintext[..HEADER_LEN], plaintext.len() as u64)?;
+                verify_expected_length(rel_path, &layout, expected)?;
+                return Ok(EncryptObjectOutcome::AlreadyEncrypted);
             }
-            validate_header_prefix(&plaintext[..HEADER_LEN], plaintext.len() as u64)?;
-            return Ok(EncryptObjectOutcome::AlreadyEncrypted);
+            if plaintext.len() >= 4 && legacy_v1::is_legacy_magic(&plaintext) {
+                return self
+                    .upgrade_legacy_v1_bytes(rel_path, &plaintext, expected)
+                    .await;
+            }
+            verify_expected_plaintext(rel_path, &plaintext, expected)?;
+            self.store_migrated_v2(rel_path, &plaintext, MigratedKind::Plaintext)
+                .await
         }
-        if plaintext.len() as u64 > MAX_MIGRATION_PLAINTEXT_BYTES {
-            return Err(AppError::PayloadTooLarge(format!(
-                "legacy media object exceeds {MAX_MIGRATION_PLAINTEXT_BYTES} byte migration limit"
-            )));
-        }
-
-        let encrypted = self
-            .cipher
-            .encrypt_object(rel_path, &plaintext, self.chunk_size)
-            .map_err(|e| {
-                tracing::error!(%rel_path, error = %e, "media encryption failed during migration");
-                AppError::Internal(anyhow!("media encryption failed"))
-            })?;
-        let plaintext_bytes = plaintext.len() as u64;
-        let ciphertext_bytes = encrypted.len() as u64;
-        // Atomic-ish in-place replace via PUT; no plaintext temp files are written.
-        self.inner
-            .put_object(rel_path, "application/octet-stream", &encrypted)
-            .await?;
-        tracing::info!(
-            %rel_path,
-            plaintext_bytes,
-            ciphertext_bytes,
-            "encrypted legacy media object in place"
-        );
-        Ok(EncryptObjectOutcome::Encrypted {
-            plaintext_bytes,
-            ciphertext_bytes,
-        })
     }
+}
+
+impl EncryptedMediaStore {
+    async fn upgrade_legacy_v1_bytes(
+        &self,
+        rel_path: &str,
+        raw: &[u8],
+        expected: &ExpectedPlaintext,
+    ) -> AppResult<EncryptObjectOutcome> {
+        let plaintext = legacy_v1::decrypt_object(&self.cipher, rel_path, raw).map_err(|e| {
+            tracing::error!(%rel_path, error = %e, "failed decrypting legacy PSL1 media object during migration");
+            AppError::Internal(anyhow!(
+                "failed to decrypt legacy PSL1 media object during migration"
+            ))
+        })?;
+        verify_expected_plaintext(rel_path, &plaintext, expected)?;
+        self.store_migrated_v2(rel_path, &plaintext, MigratedKind::LegacyV1)
+            .await
+    }
+}
+
+fn verify_expected_plaintext(
+    rel_path: &str,
+    plaintext: &[u8],
+    expected: &ExpectedPlaintext,
+) -> AppResult<()> {
+    let actual_len = u64::try_from(plaintext.len())
+        .map_err(|_| AppError::Internal(anyhow!("media plaintext size overflow")))?;
+    if actual_len != expected.byte_size {
+        tracing::warn!(
+            %rel_path,
+            expected = expected.byte_size,
+            actual = actual_len,
+            "media plaintext length does not match media_assets.byte_size; refusing to migrate"
+        );
+        return Err(AppError::Internal(anyhow!(
+            "media plaintext length does not match media_assets.byte_size"
+        )));
+    }
+    let actual_sha = hex::encode(Sha256::digest(plaintext));
+    let expected_sha = expected
+        .sha256_hex
+        .trim()
+        .trim_matches('"')
+        .to_ascii_lowercase();
+    let matches: bool = actual_sha.as_bytes().ct_eq(expected_sha.as_bytes()).into();
+    if !matches {
+        tracing::warn!(
+            %rel_path,
+            "media plaintext sha256 does not match media_assets.sha256_hex; refusing to migrate"
+        );
+        return Err(AppError::Internal(anyhow!(
+            "media plaintext sha256 does not match media_assets.sha256_hex"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_expected_length(
+    rel_path: &str,
+    layout: &Layout,
+    expected: &ExpectedPlaintext,
+) -> AppResult<()> {
+    if layout.plaintext_len != expected.byte_size {
+        tracing::warn!(
+            %rel_path,
+            expected = expected.byte_size,
+            actual = layout.plaintext_len,
+            "encrypted media plaintext length does not match media_assets.byte_size"
+        );
+        return Err(AppError::Internal(anyhow!(
+            "encrypted media plaintext length does not match media_assets.byte_size"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_header_prefix(prefix: &[u8], total_len: u64) -> AppResult<Layout> {
@@ -426,7 +546,7 @@ fn validate_header_prefix(prefix: &[u8], total_len: u64) -> AppResult<Layout> {
     }
     let header = parse_header(prefix)
         .map_err(|e| AppError::Internal(anyhow!("invalid encrypted media header: {e}")))?;
-    Layout::from_encrypted_size(total_len, header)
+    Layout::from_header_and_encrypted_size(header, total_len)
         .map_err(|e| AppError::Internal(anyhow!("invalid encrypted media layout: {e}")))
 }
 
@@ -480,6 +600,7 @@ async fn probe_object(store: &dyn MediaStore, rel_path: &str) -> AppResult<Objec
 
     let want = (HEADER_LEN as u64).min(total_len) as usize;
     let prefix = if stream.is_partial || total_len <= HEADER_LEN as u64 {
+        // Bounded probe read: never buffer a full object for header inspection.
         let bytes = to_bytes(stream.body, HEADER_LEN + 1).await.map_err(|e| {
             AppError::ServiceUnavailable(format!("media store probe read failed: {e}"))
         })?;
@@ -520,6 +641,20 @@ async fn read_stream_prefix(body: Body, want: usize) -> AppResult<Vec<u8>> {
         ));
     }
     Ok(out)
+}
+
+async fn read_object_bounded(
+    store: &dyn MediaStore,
+    rel_path: &str,
+    max_bytes: u64,
+) -> AppResult<Vec<u8>> {
+    let stream = store.get_object(rel_path, None).await?;
+    if stream.total_length > max_bytes {
+        return Err(AppError::PayloadTooLarge(format!(
+            "media object exceeds {max_bytes} byte migration limit"
+        )));
+    }
+    read_body_bounded(stream.body, max_bytes).await
 }
 
 async fn read_body_bounded(body: Body, max_bytes: u64) -> AppResult<Vec<u8>> {
@@ -716,15 +851,18 @@ struct StreamState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::crypto::FORMAT_VERSION;
+    use crate::media::crypto::{legacy_v1, FORMAT_VERSION};
     use http_body_util::BodyExt;
     use std::collections::HashMap;
     use std::sync::Mutex;
+
+    const TEST_CHUNK: u32 = MIN_CHUNK_SIZE;
 
     #[derive(Clone)]
     struct MockStore {
         objects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
         range_requests: Arc<Mutex<Vec<String>>>,
+        put_count: Arc<Mutex<usize>>,
         backend: &'static str,
     }
 
@@ -733,6 +871,7 @@ mod tests {
             Self {
                 objects: Arc::new(Mutex::new(HashMap::new())),
                 range_requests: Arc::new(Mutex::new(Vec::new())),
+                put_count: Arc::new(Mutex::new(0)),
                 backend,
             }
         }
@@ -755,6 +894,10 @@ mod tests {
         fn recorded_ranges(&self) -> Vec<String> {
             self.range_requests.lock().unwrap().clone()
         }
+
+        fn put_count(&self) -> usize {
+            *self.put_count.lock().unwrap()
+        }
     }
 
     #[async_trait]
@@ -770,6 +913,7 @@ mod tests {
             bytes: &[u8],
         ) -> AppResult<()> {
             validate_storage_rel_path(rel_path)?;
+            *self.put_count.lock().unwrap() += 1;
             self.raw_put(rel_path, bytes.to_vec());
             Ok(())
         }
@@ -803,6 +947,7 @@ mod tests {
                             "bytes {}-{}/{}",
                             range.start, range.end, total_len
                         )),
+                        total_length: total_len,
                     })
                 }
                 None => Ok(MediaStream {
@@ -810,6 +955,7 @@ mod tests {
                     is_partial: false,
                     content_length: total_len,
                     content_range: None,
+                    total_length: total_len,
                 }),
             }
         }
@@ -828,6 +974,13 @@ mod tests {
             .unwrap()
     }
 
+    fn expected_for(plaintext: &[u8]) -> ExpectedPlaintext {
+        ExpectedPlaintext {
+            byte_size: plaintext.len() as u64,
+            sha256_hex: hex::encode(Sha256::digest(plaintext)),
+        }
+    }
+
     async fn get_full(store: &EncryptedMediaStore, rel_path: &str) -> Vec<u8> {
         let stream = store.get_object(rel_path, None).await.unwrap();
         stream.body.collect().await.unwrap().to_bytes().to_vec()
@@ -836,9 +989,10 @@ mod tests {
     #[tokio::test]
     async fn roundtrip_small_multichunk_and_empty_payloads_encrypted_at_rest() {
         let inner = MockStore::new("s3");
-        let store = wrapped(&inner, 1024);
+        let store = wrapped(&inner, TEST_CHUNK);
         assert_eq!(store.backend_name(), "s3+encrypted");
         assert!(store.encryption_at_rest_enabled());
+        let c = TEST_CHUNK as usize;
 
         // Small payload
         let small = b"ID3\x04 small plaintext audio bytes".to_vec();
@@ -847,15 +1001,20 @@ mod tests {
             .await
             .unwrap();
         let raw = inner.raw_get("audio/small.mp3").unwrap();
-        assert_eq!(&raw[..4], b"PSL1");
+        assert_eq!(&raw[..4], b"PSL2");
         assert_eq!(
             raw.len() as u64,
-            Layout::encrypted_size_for(small.len() as u64, 1024).unwrap()
+            Layout::encrypted_size_for(small.len() as u64, TEST_CHUNK).unwrap()
         );
+        let header = parse_header(&raw).unwrap();
+        assert_eq!(header.version, FORMAT_VERSION);
+        assert_eq!(header.plaintext_len, small.len() as u64);
+        assert_eq!(header.chunk_count, 1);
         assert!(!raw.windows(small.len()).any(|w| w == small.as_slice()));
         let stream = store.get_object("audio/small.mp3", None).await.unwrap();
         assert!(!stream.is_partial);
         assert_eq!(stream.content_length, small.len() as u64);
+        assert_eq!(stream.total_length, small.len() as u64);
         assert!(stream.content_range.is_none());
         assert_eq!(
             stream.body.collect().await.unwrap().to_bytes().to_vec(),
@@ -863,18 +1022,19 @@ mod tests {
         );
 
         // Multi-chunk payload (3 chunks, last partial)
-        let multi: Vec<u8> = (0..(1024 * 2 + 123)).map(|i| (i % 251) as u8).collect();
+        let multi: Vec<u8> = (0..(c * 2 + 123)).map(|i| (i % 251) as u8).collect();
         store
             .put_object("audio/multi.mp3", "audio/mpeg", &multi)
             .await
             .unwrap();
         let raw = inner.raw_get("audio/multi.mp3").unwrap();
         let header = parse_header(&raw).unwrap();
-        let layout = Layout::from_encrypted_size(raw.len() as u64, header).unwrap();
+        let layout = Layout::from_header_and_encrypted_size(header, raw.len() as u64).unwrap();
         assert_eq!(layout.plaintext_len, multi.len() as u64);
         assert_eq!(layout.chunk_count, 3);
         let stream = store.get_object("audio/multi.mp3", None).await.unwrap();
         assert_eq!(stream.content_length, multi.len() as u64);
+        assert_eq!(stream.total_length, multi.len() as u64);
         assert_eq!(
             stream.body.collect().await.unwrap().to_bytes().to_vec(),
             multi
@@ -890,6 +1050,7 @@ mod tests {
         let stream = store.get_object("diagrams/empty.png", None).await.unwrap();
         assert!(!stream.is_partial);
         assert_eq!(stream.content_length, 0);
+        assert_eq!(stream.total_length, 0);
         assert!(stream.body.collect().await.unwrap().to_bytes().is_empty());
         let err = store
             .get_object("diagrams/empty.png", Some("bytes=0-0"))
@@ -902,31 +1063,47 @@ mod tests {
     #[tokio::test]
     async fn range_reads_are_byte_exact_across_chunk_boundaries() {
         let inner = MockStore::new("s3");
-        let store = wrapped(&inner, 1024);
-        let payload: Vec<u8> = (0..(1024 * 3 + 77)).map(|i| (i % 251) as u8).collect();
+        let store = wrapped(&inner, TEST_CHUNK);
+        let c = u64::from(TEST_CHUNK);
+        let payload: Vec<u8> = (0..((c * 3 + 77) as usize))
+            .map(|i| (i % 251) as u8)
+            .collect();
         let total = payload.len() as u64;
         store
             .put_object("audio/ranges.mp3", "audio/mpeg", &payload)
             .await
             .unwrap();
 
-        let cases: [(&str, u64, u64); 8] = [
-            ("bytes=0-9", 0, 9),
-            ("bytes=1024-1024", 1024, 1024),
-            ("bytes=1000-2050", 1000, 2050),
-            ("bytes=2048-3148", 2048, 3148),
-            ("bytes=3000-", 3000, total - 1),
-            ("bytes=-50", total - 50, total - 1),
-            ("bytes=0-", 0, total - 1),
-            ("bytes=1024-3071", 1024, 3071),
+        let cases: Vec<(String, u64, u64)> = vec![
+            ("bytes=0-9".to_string(), 0, 9),
+            (format!("bytes={c}-{c}"), c, c),
+            (
+                format!("bytes={}-{}", c - 24, 2 * c + 26),
+                c - 24,
+                2 * c + 26,
+            ),
+            (format!("bytes={}-{}", 2 * c, total - 1), 2 * c, total - 1),
+            (format!("bytes={}-", 3 * c), 3 * c, total - 1),
+            ("bytes=-50".to_string(), total - 50, total - 1),
+            ("bytes=0-".to_string(), 0, total - 1),
+            (format!("bytes={}-{}", c, 3 * c - 1), c, 3 * c - 1),
+            // suffix larger than the object clamps to the full range
+            (format!("bytes=-{}", total + 100), 0, total - 1),
+            // end beyond the object clamps to the last byte
+            (
+                format!("bytes={}-{}", total - 10, total + 999),
+                total - 10,
+                total - 1,
+            ),
         ];
         for (range_header, start, end) in cases {
             let stream = store
-                .get_object("audio/ranges.mp3", Some(range_header))
+                .get_object("audio/ranges.mp3", Some(&range_header))
                 .await
                 .unwrap();
             assert!(stream.is_partial, "{range_header}");
             assert_eq!(stream.content_length, end - start + 1, "{range_header}");
+            assert_eq!(stream.total_length, total, "{range_header}");
             assert_eq!(
                 stream.content_range.as_deref(),
                 Some(format!("bytes {start}-{end}/{total}").as_str()),
@@ -940,15 +1117,17 @@ mod tests {
             );
         }
 
-        // Invalid/unsatisfiable ranges report the plaintext total length
+        // Invalid/unsatisfiable ranges report the plaintext total length (416 Content-Range).
         for bad in [
-            "bytes=3149-3200",
-            "bytes=500-100",
-            "bytes=-0",
-            "bytes=abc",
-            "bytes=",
+            format!("bytes={total}-{total}"),
+            format!("bytes={total}-"),
+            format!("bytes={}-{}", total + 1, total + 10),
+            "bytes=500-100".to_string(),
+            "bytes=-0".to_string(),
+            "bytes=abc".to_string(),
+            "bytes=".to_string(),
         ] {
-            match store.get_object("audio/ranges.mp3", Some(bad)).await {
+            match store.get_object("audio/ranges.mp3", Some(&bad)).await {
                 Err(AppError::RangeNotSatisfiable(n)) => assert_eq!(n, total, "{bad}"),
                 Ok(_) => panic!("expected RangeNotSatisfiable({total}) for {bad}, got success"),
                 Err(e) => panic!("expected RangeNotSatisfiable({total}) for {bad}, got {e}"),
@@ -963,13 +1142,17 @@ mod tests {
         assert!(!stream.is_partial);
         assert!(stream.content_range.is_none());
         assert_eq!(stream.content_length, total);
+        assert_eq!(stream.total_length, total);
     }
 
     #[tokio::test]
     async fn range_fetch_targets_only_needed_encrypted_chunks() {
         let inner = MockStore::new("s3");
-        let store = wrapped(&inner, 1024);
-        let payload: Vec<u8> = (0..(1024 * 3 + 77)).map(|i| (i % 251) as u8).collect();
+        let store = wrapped(&inner, TEST_CHUNK);
+        let c = u64::from(TEST_CHUNK);
+        let payload: Vec<u8> = (0..((c * 3 + 77) as usize))
+            .map(|i| (i % 251) as u8)
+            .collect();
         store
             .put_object("audio/chunks.mp3", "audio/mpeg", &payload)
             .await
@@ -987,21 +1170,28 @@ mod tests {
             requests,
             vec![
                 format!("bytes=0-{}", HEADER_LEN - 1),
-                format!("bytes={}-{}", HEADER_LEN, HEADER_LEN + 1024 + TAG_LEN - 1),
+                format!(
+                    "bytes={}-{}",
+                    HEADER_LEN,
+                    HEADER_LEN + c as usize + TAG_LEN - 1
+                ),
             ]
         );
 
         // Range spanning chunks 1..=2: probe + exactly that contiguous encrypted span.
         inner.clear_range_requests();
         let stream = store
-            .get_object("audio/chunks.mp3", Some("bytes=1100-3000"))
+            .get_object(
+                "audio/chunks.mp3",
+                Some(&format!("bytes={}-{}", c + 100, 2 * c + 300)),
+            )
             .await
             .unwrap();
         let _ = stream.body.collect().await.unwrap();
         let requests = inner.recorded_ranges();
-        let chunk_enc = 1024 + TAG_LEN;
-        let first = HEADER_LEN + chunk_enc;
-        let last_end = HEADER_LEN + 3 * chunk_enc - 1;
+        let chunk_enc = c + TAG_LEN as u64;
+        let first = HEADER_LEN as u64 + chunk_enc;
+        let last_end = HEADER_LEN as u64 + 3 * chunk_enc - 1;
         assert_eq!(
             requests,
             vec![
@@ -1014,8 +1204,11 @@ mod tests {
     #[tokio::test]
     async fn streaming_range_larger_than_eager_limit_is_byte_exact() {
         let inner = MockStore::new("s3");
-        let store = wrapped(&inner, 4096);
-        let payload: Vec<u8> = (0..(1024 * 1100)).map(|i| (i % 251) as u8).collect();
+        let store = wrapped(&inner, TEST_CHUNK);
+        let c = u64::from(TEST_CHUNK);
+        let payload: Vec<u8> = (0..((c * 17 + 77) as usize))
+            .map(|i| (i % 251) as u8)
+            .collect();
         store
             .put_object("audio/large.mp3", "audio/mpeg", &payload)
             .await
@@ -1030,6 +1223,7 @@ mod tests {
             .unwrap();
         assert!(stream.is_partial);
         assert_eq!(stream.content_length, end - start + 1);
+        assert_eq!(stream.total_length, payload.len() as u64);
         assert_eq!(
             stream.content_range.as_deref(),
             Some(format!("bytes {start}-{end}/{}", payload.len()).as_str())
@@ -1041,14 +1235,15 @@ mod tests {
     #[tokio::test]
     async fn tamper_detection_rejects_modified_ciphertext_and_wrong_object() {
         let inner = MockStore::new("s3");
-        let store = wrapped(&inner, 1024);
-        let payload: Vec<u8> = (0..2500).map(|i| (i % 251) as u8).collect();
+        let store = wrapped(&inner, TEST_CHUNK);
+        let c = TEST_CHUNK as usize;
+        let payload: Vec<u8> = (0..(c * 2 + 452)).map(|i| (i % 251) as u8).collect();
         store
             .put_object("audio/a.mp3", "audio/mpeg", &payload)
             .await
             .unwrap();
         let valid_raw = inner.raw_get("audio/a.mp3").unwrap();
-        assert_eq!(&valid_raw[..4], b"PSL1");
+        assert_eq!(&valid_raw[..4], b"PSL2");
 
         // 1. Flip a ciphertext byte in chunk 0: eager range GET returns Err.
         let mut tampered = valid_raw.clone();
@@ -1066,9 +1261,13 @@ mod tests {
         let mut tampered_tag = valid_raw.clone();
         *tampered_tag.last_mut().unwrap() ^= 0x40;
         inner.raw_put("audio/a.mp3", tampered_tag);
+        let total = payload.len() as u64;
         assert!(matches!(
             store
-                .get_object("audio/a.mp3", Some("bytes=2400-2500"))
+                .get_object(
+                    "audio/a.mp3",
+                    Some(&format!("bytes={}-{}", total - 100, total - 1))
+                )
                 .await,
             Err(AppError::Internal(_))
         ));
@@ -1084,7 +1283,7 @@ mod tests {
         assert!(stream.body.collect().await.is_err());
 
         // 4. Swapped chunks inside the same object (index/nonce/AAD mismatch).
-        let chunk_enc = 1024 + TAG_LEN;
+        let chunk_enc = c + TAG_LEN;
         let mut swapped = valid_raw.clone();
         let chunk0 = swapped[HEADER_LEN..HEADER_LEN + chunk_enc].to_vec();
         let chunk1_src = HEADER_LEN + chunk_enc;
@@ -1096,10 +1295,26 @@ mod tests {
             Err(AppError::Internal(_))
         ));
 
-        // 5. Wrong key cannot decrypt.
+        // 5. Duplicate chunk: copying chunk 0 over the final chunk fails authentication.
+        let mut duplicated = valid_raw.clone();
+        let last_chunk_start = duplicated.len() - (452 + TAG_LEN);
+        duplicated[last_chunk_start..]
+            .copy_from_slice(&valid_raw[HEADER_LEN..HEADER_LEN + 452 + TAG_LEN]);
+        inner.raw_put("audio/a.mp3", duplicated);
+        assert!(matches!(
+            store
+                .get_object(
+                    "audio/a.mp3",
+                    Some(&format!("bytes={}-{}", total - 100, total - 1))
+                )
+                .await,
+            Err(AppError::Internal(_))
+        ));
+
+        // 6. Wrong key cannot decrypt.
         inner.raw_put("audio/a.mp3", valid_raw);
         let wrong_key_store =
-            EncryptedMediaStore::with_chunk_size(Arc::new(inner.clone()), other_key(), 1024)
+            EncryptedMediaStore::with_chunk_size(Arc::new(inner.clone()), other_key(), TEST_CHUNK)
                 .unwrap();
         assert!(matches!(
             wrong_key_store
@@ -1110,22 +1325,197 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn truncation_header_only_extra_bytes_and_forged_headers_are_rejected() {
+        let inner = MockStore::new("s3");
+        let store = wrapped(&inner, TEST_CHUNK);
+        let c = TEST_CHUNK as usize;
+        let chunk_enc = c + TAG_LEN;
+        let payload: Vec<u8> = (0..(c * 2)).map(|i| (i % 251) as u8).collect();
+        store
+            .put_object("audio/trunc.mp3", "audio/mpeg", &payload)
+            .await
+            .unwrap();
+        let raw = inner.raw_get("audio/trunc.mp3").unwrap();
+        assert_eq!(
+            raw.len(),
+            HEADER_LEN + 2 * chunk_enc,
+            "exact size header + plaintext + 16*chunks"
+        );
+
+        // Subtract one full chunk + tag (chunk-boundary truncation): rejected for full and range reads.
+        inner.raw_put("audio/trunc.mp3", raw[..raw.len() - chunk_enc].to_vec());
+        assert!(matches!(
+            store
+                .get_object("audio/trunc.mp3", Some("bytes=0-10"))
+                .await,
+            Err(AppError::Internal(_))
+        ));
+        assert!(store.get_object("audio/trunc.mp3", None).await.is_err());
+
+        // Truncate to header only / truncate header itself.
+        inner.raw_put("audio/trunc.mp3", raw[..HEADER_LEN].to_vec());
+        assert!(matches!(
+            store
+                .get_object("audio/trunc.mp3", Some("bytes=0-10"))
+                .await,
+            Err(AppError::Internal(_))
+        ));
+        assert!(store.get_object("audio/trunc.mp3", None).await.is_err());
+        inner.raw_put("audio/trunc.mp3", raw[..HEADER_LEN - 1].to_vec());
+        assert!(matches!(
+            store
+                .get_object("audio/trunc.mp3", Some("bytes=0-10"))
+                .await,
+            Err(AppError::Internal(_))
+        ));
+
+        // Extra trailing bytes (including a full tag) are rejected by exact-size validation.
+        for extra in [1usize, 16, chunk_enc] {
+            let mut extended = raw.clone();
+            extended.resize(extended.len() + extra, 0);
+            inner.raw_put("audio/trunc.mp3", extended);
+            assert!(matches!(
+                store
+                    .get_object("audio/trunc.mp3", Some("bytes=0-10"))
+                    .await,
+                Err(AppError::Internal(_))
+            ));
+            assert!(store.get_object("audio/trunc.mp3", None).await.is_err());
+        }
+
+        // Truncated final chunk (one byte short) is rejected.
+        inner.raw_put("audio/trunc.mp3", raw[..raw.len() - 1].to_vec());
+        assert!(matches!(
+            store
+                .get_object("audio/trunc.mp3", Some("bytes=0-10"))
+                .await,
+            Err(AppError::Internal(_))
+        ));
+
+        // Header rewrite attack: rewrite total_len/chunk_count to match a truncated payload.
+        // Layout/size checks pass, but AAD binds the original length/count, so decryption fails.
+        let mut forged = raw.clone();
+        forged[9..17].copy_from_slice(&(c as u64).to_be_bytes());
+        forged[17..25].copy_from_slice(&1u64.to_be_bytes());
+        let forged = forged[..HEADER_LEN + chunk_enc].to_vec();
+        inner.raw_put("audio/trunc.mp3", forged);
+        assert!(matches!(
+            store
+                .get_object("audio/trunc.mp3", Some("bytes=0-10"))
+                .await,
+            Err(AppError::Internal(_))
+        ));
+        let stream = store.get_object("audio/trunc.mp3", None).await.unwrap();
+        assert!(stream.body.collect().await.is_err());
+
+        // Inconsistent header count (declares 2 chunks but total_len implies 3) is rejected.
+        let mut inconsistent = raw.clone();
+        inconsistent[9..17].copy_from_slice(&(2 * c as u64 + 1).to_be_bytes());
+        inconsistent[17..25].copy_from_slice(&2u64.to_be_bytes());
+        inner.raw_put("audio/trunc.mp3", inconsistent);
+        assert!(matches!(
+            store
+                .get_object("audio/trunc.mp3", Some("bytes=0-10"))
+                .await,
+            Err(AppError::Internal(_))
+        ));
+
+        // Header claims a smaller object than stored (extra trailing chunk/bytes).
+        let mut fewer = raw.clone();
+        fewer[9..17].copy_from_slice(&(c as u64).to_be_bytes());
+        fewer[17..25].copy_from_slice(&1u64.to_be_bytes());
+        inner.raw_put("audio/trunc.mp3", fewer);
+        assert!(matches!(
+            store
+                .get_object("audio/trunc.mp3", Some("bytes=0-10"))
+                .await,
+            Err(AppError::Internal(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn strict_reads_reject_legacy_plaintext_and_v1_objects() {
+        let inner = MockStore::new("s3");
+        let store = wrapped(&inner, TEST_CHUNK);
+
+        // Legacy plaintext object (any non-PSL2 bytes) is never served raw.
+        let legacy = b"\x89PNG\r\n\x1a\nlegacy diagram bytes".to_vec();
+        inner.raw_put("diagrams/legacy.png", legacy.clone());
+        assert!(matches!(
+            store.get_object("diagrams/legacy.png", None).await,
+            Err(AppError::Internal(_))
+        ));
+        assert!(matches!(
+            store
+                .get_object("diagrams/legacy.png", Some("bytes=2-5"))
+                .await,
+            Err(AppError::Internal(_))
+        ));
+        assert_eq!(inner.raw_get("diagrams/legacy.png").unwrap(), legacy);
+
+        // Empty plaintext object is rejected (a valid empty v2 object is a 41-byte header).
+        inner.raw_put("diagrams/empty_legacy.png", Vec::new());
+        assert!(matches!(
+            store.get_object("diagrams/empty_legacy.png", None).await,
+            Err(AppError::Internal(_))
+        ));
+
+        // Legacy PSL1 v1 object is rejected by serving reads; migration-only helper can read it.
+        let v1_plaintext = b"legacy v1 audio payload".to_vec();
+        let v1_raw = legacy_v1::encrypt_object_for_test(
+            &MediaCipher::new(test_key()),
+            "audio/v1.mp3",
+            &v1_plaintext,
+            TEST_CHUNK,
+        )
+        .unwrap();
+        assert_eq!(&v1_raw[..4], b"PSL1");
+        inner.raw_put("audio/v1.mp3", v1_raw.clone());
+        assert!(matches!(
+            store.get_object("audio/v1.mp3", None).await,
+            Err(AppError::Internal(_))
+        ));
+        assert!(matches!(
+            store.get_object("audio/v1.mp3", Some("bytes=0-5")).await,
+            Err(AppError::Internal(_))
+        ));
+        assert_eq!(inner.raw_get("audio/v1.mp3").unwrap(), v1_raw);
+
+        // Unknown magic / malformed v2 header also fails closed.
+        inner.raw_put("audio/unknown.mp3", b"PSL3\x00payload".to_vec());
+        assert!(matches!(
+            store.get_object("audio/unknown.mp3", None).await,
+            Err(AppError::Internal(_))
+        ));
+        let mut bad_header = crate::media::crypto::build_header(TEST_CHUNK, 1, 1, [5u8; 16])
+            .unwrap()
+            .to_vec();
+        bad_header[4] = FORMAT_VERSION + 1;
+        inner.raw_put("audio/badver.mp3", bad_header);
+        assert!(matches!(
+            store.get_object("audio/badver.mp3", None).await,
+            Err(AppError::Internal(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn malformed_encrypted_headers_fail_closed_instead_of_serving_plaintext() {
         let inner = MockStore::new("s3");
-        let store = wrapped(&inner, 1024);
+        let store = wrapped(&inner, TEST_CHUNK);
 
-        // Magic present but header truncated.
-        inner.raw_put("audio/trunc.mp3", b"PSL1\x01short".to_vec());
+        // Magic present but header truncated (must reach HEADER_LEN before magic is accepted).
+        let short_magic = b"PSL2\x02short".to_vec();
+        assert!(short_magic.len() < HEADER_LEN);
+        inner.raw_put("audio/trunc.mp3", short_magic);
         assert!(matches!(
             store.get_object("audio/trunc.mp3", None).await,
             Err(AppError::Internal(_))
         ));
 
         // Valid header with unsupported version.
-        let mut bad_version = crate::media::crypto::build_header(1024, [5u8; 16])
+        let mut bad_version = crate::media::crypto::build_header(TEST_CHUNK, 0, 0, [5u8; 16])
             .unwrap()
             .to_vec();
-        bad_version.push(0); // one byte body (malformed too)
         bad_version[4] = FORMAT_VERSION + 1;
         inner.raw_put("audio/badver.mp3", bad_version);
         assert!(matches!(
@@ -1133,91 +1523,162 @@ mod tests {
             Err(AppError::Internal(_))
         ));
 
-        // Valid header with illegal chunk size.
-        let mut bad_chunk = crate::media::crypto::build_header(1024, [6u8; 16])
-            .unwrap()
-            .to_vec();
-        bad_chunk[5..9].copy_from_slice(&7u32.to_be_bytes());
-        inner.raw_put("audio/badchunk.mp3", bad_chunk);
-        assert!(matches!(
-            store.get_object("audio/badchunk.mp3", None).await,
-            Err(AppError::Internal(_))
-        ));
+        // Valid header with illegal chunk sizes (below clamped min and above clamped max).
+        for bad_size in [7u32, MIN_CHUNK_SIZE - 1, MAX_CHUNK_SIZE + 1] {
+            let mut bad_chunk = crate::media::crypto::build_header(TEST_CHUNK, 0, 0, [6u8; 16])
+                .unwrap()
+                .to_vec();
+            bad_chunk[5..9].copy_from_slice(&bad_size.to_be_bytes());
+            inner.raw_put("audio/badchunk.mp3", bad_chunk);
+            assert!(matches!(
+                store.get_object("audio/badchunk.mp3", None).await,
+                Err(AppError::Internal(_))
+            ));
+        }
 
-        // Truncated final chunk layout (payload remainder <= tag length).
-        let mut bad_layout = crate::media::crypto::build_header(1024, [7u8; 16])
+        // Tampered header with chunk_count/length mismatch.
+        let mut bad_layout = crate::media::crypto::build_header(TEST_CHUNK, 0, 0, [7u8; 16])
             .unwrap()
             .to_vec();
-        bad_layout.extend_from_slice(&[0u8; 8]); // payload 8 bytes, impossible
+        bad_layout[9..17].copy_from_slice(&1u64.to_be_bytes());
         inner.raw_put("audio/badlayout.mp3", bad_layout);
         assert!(matches!(
             store.get_object("audio/badlayout.mp3", None).await,
             Err(AppError::Internal(_))
         ));
+
+        // Header declares 1 plaintext byte but object has no chunk payload.
+        let header_only_mismatch = crate::media::crypto::build_header(TEST_CHUNK, 1, 1, [7u8; 16])
+            .unwrap()
+            .to_vec();
+        inner.raw_put("audio/badlayout2.mp3", header_only_mismatch);
+        assert!(matches!(
+            store.get_object("audio/badlayout2.mp3", None).await,
+            Err(AppError::Internal(_))
+        ));
     }
 
     #[tokio::test]
-    async fn legacy_plaintext_objects_are_served_unchanged() {
+    async fn legacy_v1_objects_are_upgraded_to_v2_by_migration() {
         let inner = MockStore::new("s3");
-        let store = wrapped(&inner, 1024);
-        let legacy = b"\x89PNG\r\n\x1a\nlegacy diagram bytes".to_vec();
-        inner.raw_put("diagrams/legacy.png", legacy.clone());
+        let store = wrapped(&inner, TEST_CHUNK);
+        let c = TEST_CHUNK as usize;
+        let plaintext: Vec<u8> = (0..(c * 2 + 333)).map(|i| (i % 251) as u8).collect();
+        let expected = expected_for(&plaintext);
+        let v1_raw = legacy_v1::encrypt_object_for_test(
+            &MediaCipher::new(test_key()),
+            "audio/v1.mp3",
+            &plaintext,
+            TEST_CHUNK,
+        )
+        .unwrap();
+        assert_eq!(&v1_raw[..4], b"PSL1");
+        inner.raw_put("audio/v1.mp3", v1_raw);
 
-        let stream = store.get_object("diagrams/legacy.png", None).await.unwrap();
-        assert!(!stream.is_partial);
-        assert_eq!(stream.content_length, legacy.len() as u64);
-        assert!(stream.content_range.is_none());
-        assert_eq!(
-            stream.body.collect().await.unwrap().to_bytes().to_vec(),
-            legacy
-        );
-
-        let stream = store
-            .get_object("diagrams/legacy.png", Some("bytes=2-5"))
-            .await
-            .unwrap();
-        assert!(stream.is_partial);
-        assert_eq!(stream.content_length, 4);
-        assert_eq!(
-            stream.content_range.as_deref(),
-            Some(format!("bytes 2-5/{}", legacy.len()).as_str())
-        );
-        assert_eq!(
-            stream.body.collect().await.unwrap().to_bytes().to_vec(),
-            b"NG\r\n"
-        );
-        // Read path never mutates legacy objects.
-        assert_eq!(inner.raw_get("diagrams/legacy.png").unwrap(), legacy);
-
-        // Empty legacy object
-        inner.raw_put("diagrams/empty_legacy.png", Vec::new());
-        let stream = store
-            .get_object("diagrams/empty_legacy.png", None)
-            .await
-            .unwrap();
-        assert!(!stream.is_partial);
-        assert_eq!(stream.content_length, 0);
-        assert!(stream.body.collect().await.unwrap().to_bytes().is_empty());
+        // v1 is not served before migration (strict fail-closed).
         assert!(matches!(
-            store
-                .get_object("diagrams/empty_legacy.png", Some("bytes=0-1"))
-                .await,
-            Err(AppError::RangeNotSatisfiable(0))
+            store.get_object("audio/v1.mp3", None).await,
+            Err(AppError::Internal(_))
         ));
+
+        let outcome = store
+            .migrate_object("audio/v1.mp3", &expected)
+            .await
+            .unwrap();
+        let expected_cipher =
+            Layout::encrypted_size_for(plaintext.len() as u64, TEST_CHUNK).unwrap();
+        assert_eq!(
+            outcome,
+            EncryptObjectOutcome::Upgraded {
+                plaintext_bytes: plaintext.len() as u64,
+                ciphertext_bytes: expected_cipher,
+            }
+        );
+        assert_eq!(inner.put_count(), 1);
+        let raw = inner.raw_get("audio/v1.mp3").unwrap();
+        assert_eq!(&raw[..4], b"PSL2");
+        assert_eq!(raw.len() as u64, expected_cipher);
+        let header = parse_header(&raw).unwrap();
+        assert_eq!(header.plaintext_len, plaintext.len() as u64);
+        assert_eq!(header.chunk_count, 3);
+
+        // Served as plaintext after upgrade, including ranges across chunk boundaries.
+        assert_eq!(get_full(&store, "audio/v1.mp3").await, plaintext);
+        let stream = store
+            .get_object(
+                "audio/v1.mp3",
+                Some(&format!("bytes={}-{}", c - 10, c + 10)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream.total_length, plaintext.len() as u64);
+        assert_eq!(
+            stream.body.collect().await.unwrap().to_bytes().to_vec(),
+            plaintext[c - 10..=c + 10]
+        );
+
+        // Idempotent second run skips without another PUT.
+        let outcome2 = store
+            .migrate_object("audio/v1.mp3", &expected)
+            .await
+            .unwrap();
+        assert_eq!(outcome2, EncryptObjectOutcome::AlreadyEncrypted);
+        assert_eq!(inner.put_count(), 1);
+        assert_eq!(inner.raw_get("audio/v1.mp3").unwrap(), raw);
+
+        // Tampered v1 fails migration and is not overwritten.
+        let mut broken = legacy_v1::encrypt_object_for_test(
+            &MediaCipher::new(test_key()),
+            "audio/broken.mp3",
+            &plaintext,
+            TEST_CHUNK,
+        )
+        .unwrap();
+        *broken.last_mut().unwrap() ^= 0x01;
+        inner.raw_put("audio/broken.mp3", broken.clone());
+        assert!(matches!(
+            store.migrate_object("audio/broken.mp3", &expected).await,
+            Err(AppError::Internal(_))
+        ));
+        assert_eq!(inner.raw_get("audio/broken.mp3").unwrap(), broken);
+        assert_eq!(inner.put_count(), 1);
+
+        // Metadata mismatch on a valid v1 object is refused without PUT.
+        let valid_v1 = legacy_v1::encrypt_object_for_test(
+            &MediaCipher::new(test_key()),
+            "audio/mismatch.mp3",
+            &plaintext,
+            TEST_CHUNK,
+        )
+        .unwrap();
+        inner.raw_put("audio/mismatch.mp3", valid_v1.clone());
+        let wrong_sha = ExpectedPlaintext {
+            byte_size: plaintext.len() as u64,
+            sha256_hex: "00".repeat(32),
+        };
+        assert!(matches!(
+            store.migrate_object("audio/mismatch.mp3", &wrong_sha).await,
+            Err(AppError::Internal(_))
+        ));
+        assert_eq!(inner.raw_get("audio/mismatch.mp3").unwrap(), valid_v1);
+        assert_eq!(inner.put_count(), 1);
     }
 
     #[tokio::test]
     async fn migration_encrypts_plaintext_in_place_and_is_idempotent() {
         let inner = MockStore::new("s3");
-        let store = wrapped(&inner, 1024);
-        let plaintext: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
+        let store = wrapped(&inner, TEST_CHUNK);
+        let c = TEST_CHUNK as usize;
+        let plaintext: Vec<u8> = (0..(c * 2 + 452)).map(|i| (i % 251) as u8).collect();
+        let expected = expected_for(&plaintext);
         inner.raw_put("audio/legacy.mp3", plaintext.clone());
 
         let outcome = store
-            .encrypt_plaintext_object("audio/legacy.mp3")
+            .migrate_object("audio/legacy.mp3", &expected)
             .await
             .unwrap();
-        let expected_enc_len = Layout::encrypted_size_for(plaintext.len() as u64, 1024).unwrap();
+        let expected_enc_len =
+            Layout::encrypted_size_for(plaintext.len() as u64, TEST_CHUNK).unwrap();
         assert_eq!(
             outcome,
             EncryptObjectOutcome::Encrypted {
@@ -1225,23 +1686,26 @@ mod tests {
                 ciphertext_bytes: expected_enc_len,
             }
         );
+        assert_eq!(inner.put_count(), 1);
         let raw = inner.raw_get("audio/legacy.mp3").unwrap();
         assert_eq!(raw.len() as u64, expected_enc_len);
-        assert_eq!(&raw[..4], b"PSL1");
+        assert_eq!(&raw[..4], b"PSL2");
         assert_eq!(get_full(&store, "audio/legacy.mp3").await, plaintext);
 
-        // Idempotent second run skips without changing bytes.
+        // Idempotent second run skips without changing bytes or issuing a PUT.
         let outcome2 = store
-            .encrypt_plaintext_object("audio/legacy.mp3")
+            .migrate_object("audio/legacy.mp3", &expected)
             .await
             .unwrap();
         assert_eq!(outcome2, EncryptObjectOutcome::AlreadyEncrypted);
         assert_eq!(inner.raw_get("audio/legacy.mp3").unwrap(), raw);
+        assert_eq!(inner.put_count(), 1);
 
         // Empty legacy object migrates to a header-only encrypted object.
         inner.raw_put("diagrams/empty.png", Vec::new());
+        let empty_expected = expected_for(&[]);
         let outcome = store
-            .encrypt_plaintext_object("diagrams/empty.png")
+            .migrate_object("diagrams/empty.png", &empty_expected)
             .await
             .unwrap();
         assert_eq!(
@@ -1251,18 +1715,58 @@ mod tests {
                 ciphertext_bytes: HEADER_LEN as u64,
             }
         );
+        assert_eq!(inner.put_count(), 2);
         assert_eq!(
             store
-                .encrypt_plaintext_object("diagrams/empty.png")
+                .migrate_object("diagrams/empty.png", &empty_expected)
                 .await
                 .unwrap(),
             EncryptObjectOutcome::AlreadyEncrypted
         );
+        assert_eq!(inner.put_count(), 2);
+        assert!(get_full(&store, "diagrams/empty.png").await.is_empty());
+
+        // Metadata mismatch (wrong length or sha) refuses to migrate and does not PUT.
+        let protected = b"plaintext that must not be overwritten".to_vec();
+        inner.raw_put("audio/mismatch.mp3", protected.clone());
+        let wrong_len = ExpectedPlaintext {
+            byte_size: protected.len() as u64 + 1,
+            sha256_hex: hex::encode(Sha256::digest(&protected)),
+        };
+        assert!(matches!(
+            store.migrate_object("audio/mismatch.mp3", &wrong_len).await,
+            Err(AppError::Internal(_))
+        ));
+        let wrong_sha = ExpectedPlaintext {
+            byte_size: protected.len() as u64,
+            sha256_hex: "ab".repeat(32),
+        };
+        assert!(matches!(
+            store.migrate_object("audio/mismatch.mp3", &wrong_sha).await,
+            Err(AppError::Internal(_))
+        ));
+        assert_eq!(inner.raw_get("audio/mismatch.mp3").unwrap(), protected);
+        assert_eq!(inner.put_count(), 2);
 
         // Missing object surfaces NotFound.
         assert!(matches!(
-            store.encrypt_plaintext_object("audio/missing.mp3").await,
+            store.migrate_object("audio/missing.mp3", &expected).await,
             Err(AppError::NotFound(_))
+        ));
+
+        // Already-v2 object with mismatched DB byte_size is reported as failed, not skipped.
+        let payload = b"already v2 payload".to_vec();
+        store
+            .put_object("audio/already.mp3", "audio/mpeg", &payload)
+            .await
+            .unwrap();
+        let stale = ExpectedPlaintext {
+            byte_size: payload.len() as u64 + 1,
+            sha256_hex: hex::encode(Sha256::digest(&payload)),
+        };
+        assert!(matches!(
+            store.migrate_object("audio/already.mp3", &stale).await,
+            Err(AppError::Internal(_))
         ));
     }
 }

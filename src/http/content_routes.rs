@@ -913,11 +913,50 @@ async fn list_probetests(
     .fetch_all(&state.pool)
     .await?;
 
+    let latest_rows = sqlx::query(
+        r#"
+        SELECT DISTINCT ON (pa.document_slug)
+               pa.document_slug, pa.id, pa.started_at, pa.completed_at, pa.elapsed_seconds,
+               pa.section_scores_json, pa.written_points, pa.written_max_points,
+               pa.written_grade, pa.oral_grade, pa.final_grade, pa.notes
+        FROM probetest_attempts pa
+        WHERE pa.user_id = $1
+        ORDER BY pa.document_slug, pa.started_at DESC, pa.id DESC
+        "#,
+    )
+    .bind(user.id)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let mut latest_attempts: HashMap<String, Value> = HashMap::new();
+    for r in latest_rows {
+        let slug: String = r.get("document_slug");
+        latest_attempts.insert(
+            slug.clone(),
+            json!({
+                "id": r.get::<Uuid, _>("id"),
+                "document_slug": slug,
+                "started_at": r.get::<chrono::DateTime<chrono::Utc>, _>("started_at"),
+                "completed_at": r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("completed_at"),
+                "elapsed_seconds": r.get::<i32, _>("elapsed_seconds"),
+                "section_scores": r.get::<Value, _>("section_scores_json"),
+                "written_points": dec_to_f64(r.get::<Option<Decimal>, _>("written_points")),
+                "written_max_points": dec_to_f64(r.get::<Option<Decimal>, _>("written_max_points")),
+                "written_grade": dec_to_f64(r.get::<Option<Decimal>, _>("written_grade")),
+                "oral_grade": dec_to_f64(r.get::<Option<Decimal>, _>("oral_grade")),
+                "final_grade": dec_to_f64(r.get::<Option<Decimal>, _>("final_grade")),
+                "notes": r.get::<String, _>("notes"),
+            }),
+        );
+    }
+
     let probetests: Vec<Value> = rows
         .into_iter()
         .map(|r| {
+            let slug: String = r.get("document_slug");
+            let latest_attempt = latest_attempts.get(&slug).cloned().unwrap_or(Value::Null);
             json!({
-                "slug": r.get::<String, _>("document_slug"),
+                "slug": slug,
                 "title": r.get::<String, _>("title"),
                 "pruefungsbereich": r.get::<String, _>("pruefungsbereich"),
                 "bm_gap": r.get::<Option<String>, _>("bm_gap"),
@@ -928,6 +967,8 @@ async fn list_probetests(
                 "oral_exam_minutes": r.get::<Option<i16>, _>("oral_exam_minutes"),
                 "sections": r.get::<Value, _>("sections_json"),
                 "allowed_aids": r.get::<Value, _>("allowed_aids_json"),
+                "sort_order": r.get::<i16, _>("sort_order"),
+                "latest_attempt": latest_attempt,
                 "best_grade": r.get::<Option<f64>, _>("best_grade"),
                 "attempt_count": r.get::<i64, _>("attempt_count"),
             })

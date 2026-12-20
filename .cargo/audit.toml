@@ -1,0 +1,13 @@
+[advisories]
+# Only Cargo.lock-only optional SQLx drivers below are affected; only the
+# PostgreSQL driver is enabled, so these crates are never built or shipped.
+ignore = [
+    # RUSTSEC-2026-0459 (libsqlite3-sys 0.30.1): optional sqlx-sqlite 0.8.6.
+    # `cargo tree -i libsqlite3-sys` is empty. sqlx 0.8 pins libsqlite3-sys
+    # ^0.30.1; the fixed >=0.39.0 requires a major sqlx 0.9 upgrade.
+    "RUSTSEC-2026-0459",
+    # RUSTSEC-2023-0071 (rsa 0.9.10): optional sqlx-mysql 0.8.6. The project's
+    # own dev-only rsa dependency is upgraded to 0.10.0.
+    # `cargo tree -i rsa@0.9.10` is empty; fixed only via major sqlx 0.9.
+    "RUSTSEC-2023-0071",
+]

@@ -4,7 +4,7 @@ use crate::media::validate_media_filename;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use std::collections::HashMap;
 use std::path::Path;
 use subtle::ConstantTimeEq;
@@ -185,7 +185,9 @@ async fn upsert_content_inner(
 
     // 3. Documents
     for doc in &payload.documents {
-        if existing_hashes.get(&doc.slug).map(String::as_str) == Some(doc.content_hash.as_str()) {
+        if !payload.force_resync
+            && existing_hashes.get(&doc.slug).map(String::as_str) == Some(doc.content_hash.as_str())
+        {
             unchanged += 1;
             continue;
         }
@@ -615,10 +617,28 @@ pub async fn store_media_upload(
     Ok(actual_sha)
 }
 
+/// Serialize mutations of one media object (`storage_rel_path`) across the upload route
+/// and the admin migration route using a transaction-scoped PostgreSQL advisory lock.
+///
+/// Both callers must acquire this lock inside the same transaction that performs the
+/// object write/DB update, using the canonical `{kind}/{filename}` storage key. This
+/// prevents migration from overwriting a concurrent newer upload (and vice versa).
+pub async fn lock_media_object(conn: &mut PgConnection, storage_rel_path: &str) -> AppResult<()> {
+    let lock_key = format!("passerelle:media:{storage_rel_path}");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(lock_key)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// Upload media through the configured `MediaStore` (SeaweedFS S3 or local filesystem)
 /// after strict filename validation, per-kind size bounds, and constant-time SHA-256 verification.
+///
+/// The caller must hold [`lock_media_object`] for `"{kind}/{filename}"` in the same
+/// transaction as `conn`.
 pub async fn store_media_via_store(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     store: &dyn crate::media::MediaStore,
     kind: &str,
     filename: &str,
@@ -713,7 +733,7 @@ pub async fn store_media_via_store(
     .bind(duration_secs)
     .bind(width_px)
     .bind(height_px)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
 
     Ok(actual_sha)

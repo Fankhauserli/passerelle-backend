@@ -30,27 +30,56 @@ Private SeaweedFS S3 bucket (not publicly routed)
   sync API) goes through `state.media_store.put_object`; there are no direct S3 writers in the
   application.
 
-### Encryption at rest (`PSL1` container)
+### Encryption at rest (`PSL2` v2 container)
 
 When S3 is configured, S3 objects are encrypted at rest with chunked AEAD
 (XChaCha20-Poly1305, 32-byte key) via `EncryptedMediaStore`:
 
-* Header (25 bytes): magic `PSL1` | version `0x01` | `chunk_size` u32 BE (1 MiB default) |
-  16-byte random per-object nonce prefix.
-* Body: independently encrypted chunks; nonce = `nonce_prefix` || chunk index (u64 BE);
-  Poly1305 tag (16 bytes) appended per chunk.
-* AAD binds magic, format version, chunk size, object key (`storage_rel_path`, e.g.
-  `audio/EP01_...mp3`), and chunk index, so chunks cannot be moved between objects or reordered.
+* Header (**41 bytes**, all integers big-endian):
+  | Offset | Field | Size | Meaning |
+  |---|---:|---:|---|
+  | 0 | magic | 4 B | `PSL2` |
+  | 4 | version | 1 B | `0x02` |
+  | 5 | `chunk_size` | 4 B | u32 plaintext chunk size; accepted range 64 KiB..=2 MiB, default 1 MiB |
+  | 9 | `plaintext_len` | 8 B | u64 total plaintext length |
+  | 17 | `chunk_count` | 8 B | u64 chunk count (`0` for empty plaintext, else `ceil(plaintext_len / chunk_size)`) |
+  | 25 | `nonce_prefix` | 16 B | random per-object nonce prefix |
+  | 41 | — | — | body starts here |
+* Body: `chunk_count` independently encrypted chunks. Every non-final plaintext chunk is exactly
+  `chunk_size` bytes; the final chunk is the remainder and may be shorter (or exactly `chunk_size`).
+  Empty plaintext is a header-only 41-byte object.
+* Nonce = `nonce_prefix` (16 B) || chunk index (u64 BE); Poly1305 tag (16 B) appended per chunk.
+* AAD = `PSL2` || version || `chunk_size` || `plaintext_len` || `chunk_count` ||
+  `rel_path.len()` (u32 BE) || `rel_path` || chunk index (u64 BE). This authenticates the total
+  plaintext length and chunk count in addition to object key, chunk position, format version, and
+  chunking parameters, so chunks cannot be moved between objects/reordered and the object cannot be
+  truncated at a chunk boundary, truncated to the header, extended with trailing bytes, or have its
+  length/count rewritten.
+* Exact encrypted object size = `41 + plaintext_len + 16 * chunk_count`. Readers verify the actual
+  object size (from the probe Range response's `Content-Range` total) against this exact value
+  before serving any bytes. Chunk sizes outside 64 KiB..=2 MiB are rejected and the probe reads at
+  most 41 bytes, so a tampered header cannot drive oversized pre-auth allocations or reads.
 * S3 `Content-Type` is uniformly `application/octet-stream`; filenames/MIME types live only in
   PostgreSQL.
-* Existing plaintext objects (without the `PSL1` magic) are still detected and served unchanged
-  while a warning/counter (`media_legacy_plaintext_served_total`) is emitted, so migration is safe.
 
-Range reads are plaintext-transparent: the store probes only the header/size (tiny S3 Range GET),
-parses the client `Range` against the **plaintext** length, maps it to the minimal encrypted chunk
-span, fetches only those bytes via S3 Range GETs, authenticates/decrypts each chunk, and slices the
-exact requested bytes. Full-file GETs and ranges above 1 MiB stream lazily (up to 4 chunks per S3
-fetch, ~4 MiB bounded memory). Invalid ranges return `416` with `Content-Range: bytes */<plaintext_len>`.
+### Strict fail-closed reads (no plaintext/v1 fallback)
+
+* `get_object` accepts **only** authenticated `PSL2` v2 objects. Legacy plaintext objects (any
+  non-`PSL2` bytes, including `PSL1` v1 containers) fail closed with an error log and HTTP 500 —
+  there is no raw storage passthrough. Deploying this version therefore requires running the
+  migration below immediately; pre-v2 objects are not served until migrated.
+* `serve_media` additionally compares the decrypted plaintext `total_length` against
+  `media_assets.byte_size` and fails closed (with a warning) on mismatch. ETag/304 handling still
+  uses the plaintext SHA-256 from `media_assets`.
+* Range reads are plaintext-transparent: the store probes only the header/size (tiny S3 Range GET),
+  parses the client `Range` against the **plaintext** length, maps it to the minimal encrypted chunk
+  span, fetches only those bytes via S3 Range GETs, authenticates/decrypts each chunk, and slices the
+  exact requested bytes. Full-file GETs and ranges above 1 MiB stream lazily (up to 4 chunks per S3
+  fetch, ~4 MiB bounded memory). Invalid ranges return `416` with
+  `Content-Range: bytes */<plaintext_total_len>`; S3 416 responses preserve the backend's real
+  total when present (no legacy `bytes */0`).
+* Legacy `PSL1` v1 objects are decrypted only by the crate-private migration-only `legacy_v1`
+  helper in `src/media/crypto.rs`, which is not reachable from `get_object` or media routes.
 
 ### Configuration and key contract
 
@@ -66,11 +95,10 @@ fetch, ~4 MiB bounded memory). Invalid ranges return `416` with `Content-Range: 
   plaintext. If the key is set, local storage is wrapped and encrypted (`local+encrypted`).
 * Media backend reporting reflects encryption (`s3+encrypted` in sync media/content responses).
 
-### Migrating existing plaintext S3 objects
+### Migrating existing objects to `PSL2` v2 (`POST /api/admin/sync/media/encrypt-existing`)
 
-Deploy the new backend with `MEDIA_ENCRYPTION_KEY` first, then run the admin-sync protected,
-idempotent migration endpoint once (bounded concurrency 2; skips objects that already carry the
-`PSL1` magic):
+After deploying the new backend with the existing `MEDIA_ENCRYPTION_KEY`, run the admin-sync
+protected, idempotent migration endpoint immediately:
 
 ```bash
 curl -sS -X POST \
@@ -78,7 +106,37 @@ curl -sS -X POST \
   https://passerelle.voyagera.ch/api/admin/sync/media/encrypt-existing
 ```
 
-It iterates `media_assets.storage_rel_path`, reads each legacy object, encrypts it in memory, and
-replaces the S3 object with a single PUT (no plaintext temp files). Response counts:
-`scanned`, `encrypted`, `already_encrypted`, `failed`, `plaintext_bytes_encrypted`,
-`ciphertext_bytes_written`, `media_backend`, and up to 20 `errors`. Re-running is safe.
+The endpoint iterates `media_assets.storage_rel_path` with bounded concurrency 2 and, per object:
+
+* legacy plaintext object → encrypted as `PSL2` v2, counted in `encrypted`;
+* legacy `PSL1` v1 object → decrypted via the migration-only v1 reader and re-encrypted as `PSL2`
+  v2, counted in `upgraded`;
+* already-`PSL2` v2 object → validated (header/size/`byte_size`) and skipped, counted in
+  `already_encrypted`;
+* any plaintext recovered from storage is verified against `media_assets.byte_size` and
+  `media_assets.sha256_hex` before a single replacement PUT; mismatches or decryption/tamper errors
+  fail the object (`failed`) without overwriting it. No plaintext temp files are written; reads are
+  bounded (64 MiB plaintext, 66 MiB stored v1).
+
+Race safety: each object's read/encrypt/PUT (migration) and PUT/DB-upsert (upload) run inside a
+PostgreSQL transaction holding `pg_advisory_xact_lock(hashtextextended('passerelle:media:' ||
+storage_rel_path, 0))`. The per-object lock is shared by `PUT /api/admin/sync/media/{kind}/{filename}`
+and the migration, held only around that object, and released on commit/rollback, so a migration
+cannot overwrite a concurrent newer upload.
+
+Response JSON:
+`scanned`, `encrypted`, `upgraded`, `already_encrypted`, `failed`,
+`plaintext_bytes_encrypted` (total plaintext bytes of encrypted + upgraded objects),
+`ciphertext_bytes_written`, `media_backend`, and up to 20 `errors` entries
+(`{"rel_path": ..., "error": ...}`). Re-running is safe: on the live bucket (83 objects, all legacy
+`PSL1` v1) the first run is expected to report `scanned=83`, `upgraded=83`, `encrypted=0`,
+`already_encrypted=0`, and a second run `scanned=83`, `already_encrypted=83`, `upgraded=0`.
+
+## Content sync
+
+`passerelle-sync --vault <vault> --supplements content/supplements --api-url <url> --token <token>`
+parses the vault and idempotently uploads changed media plus a content batch to
+`POST /api/admin/sync/content`. Documents whose `content_hash` matches the stored hash are skipped;
+pass `--force` (sets `force_resync` in the payload) after parser changes such as the math-aware
+table splitter so every document's stored `structured_json` is regenerated. Media uploads remain
+diffed by SHA-256 and are skipped when unchanged.

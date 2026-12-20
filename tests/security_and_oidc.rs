@@ -6,14 +6,17 @@ use base64::Engine;
 use chrono::{Duration, Utc};
 use ed25519_dalek::pkcs8::EncodePrivateKey as EdEncodePrivateKey;
 use ed25519_dalek::SigningKey as EdSigningKey;
+use getrandom::rand_core::UnwrapErr;
+use getrandom::SysRng;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use p256::ecdsa::SigningKey as P256SigningKey;
+use p256::elliptic_curve::Generate as _;
+use p256::pkcs8::EncodePrivateKey as P256EncodePrivateKey;
 use passerelle_backend::auth::oidc::{JwksClient, OidcDiscovery, OidcService};
 use passerelle_backend::config::Config;
-use rand::rngs::OsRng;
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use rsa::traits::PublicKeyParts;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey as RsaPrivateKey;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -51,12 +54,16 @@ async fn start_mock_jwks(initial_keys: Vec<Value>) -> (String, MockJwksState) {
     (format!("http://{addr}"), state)
 }
 
+fn sys_rng() -> UnwrapErr<SysRng> {
+    UnwrapErr(SysRng)
+}
+
 fn rsa_jwk_and_encoding_key(kid: &str) -> (Value, EncodingKey) {
-    let priv_key = RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
+    let priv_key = RsaPrivateKey::new(&mut sys_rng(), 2048).unwrap();
     let pem = priv_key.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF).unwrap();
     let enc = EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap();
-    let n = URL_SAFE_NO_PAD.encode(priv_key.n().to_bytes_be());
-    let e = URL_SAFE_NO_PAD.encode(priv_key.e().to_bytes_be());
+    let n = URL_SAFE_NO_PAD.encode(priv_key.n_bytes());
+    let e = URL_SAFE_NO_PAD.encode(priv_key.e_bytes());
     let jwk = json!({
         "kty": "RSA",
         "use": "sig",
@@ -69,11 +76,11 @@ fn rsa_jwk_and_encoding_key(kid: &str) -> (Value, EncodingKey) {
 }
 
 fn es256_jwk_and_encoding_key(kid: &str) -> (Value, EncodingKey) {
-    let sk = P256SigningKey::random(&mut OsRng);
-    let pkcs8 = sk.to_pkcs8_der().unwrap();
+    let sk = P256SigningKey::generate_from_rng(&mut sys_rng());
+    let pkcs8 = P256EncodePrivateKey::to_pkcs8_der(&sk).unwrap();
     let enc = EncodingKey::from_ec_der(pkcs8.as_bytes());
     let vk = sk.verifying_key();
-    let pt = vk.to_encoded_point(false);
+    let pt = vk.to_sec1_point(false);
     let x = URL_SAFE_NO_PAD.encode(pt.x().unwrap());
     let y = URL_SAFE_NO_PAD.encode(pt.y().unwrap());
     let jwk = json!({
@@ -89,8 +96,8 @@ fn es256_jwk_and_encoding_key(kid: &str) -> (Value, EncodingKey) {
 }
 
 fn eddsa_jwk_and_encoding_key(kid: &str) -> (Value, EncodingKey) {
-    let sk = EdSigningKey::generate(&mut OsRng);
-    let pkcs8 = sk.to_pkcs8_der().unwrap();
+    let sk = EdSigningKey::generate(&mut sys_rng());
+    let pkcs8 = EdEncodePrivateKey::to_pkcs8_der(&sk).unwrap();
     let enc = EncodingKey::from_ed_der(pkcs8.as_bytes());
     let x = URL_SAFE_NO_PAD.encode(sk.verifying_key().to_bytes());
     let jwk = json!({

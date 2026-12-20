@@ -1432,6 +1432,7 @@ mod tests {
         let payload = SyncContentPayload {
             sync_batch_id: uuid::Uuid::new_v4(),
             prune_missing: false,
+            force_resync: false,
             subjects: vec![],
             documents: vec![crate::content::DocumentPayload {
                 slug: "01_Zellbiologie_und_Biomembranen".into(),

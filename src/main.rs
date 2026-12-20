@@ -68,7 +68,7 @@ async fn main() -> anyhow::Result<()> {
             let encrypted = EncryptedMediaStore::new(base_media_store, key);
             tracing::info!(
                 backend = encrypted.backend_name(),
-                "chunked AEAD media encryption at rest enabled"
+                "chunked AEAD (PSL2 v2) media encryption at rest enabled"
             );
             Arc::new(encrypted)
         }

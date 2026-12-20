@@ -38,6 +38,9 @@ jobs:
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+        # Advisory while unmaintained warnings (chrono, unsafe-libyaml) remain:
+        # audit-check fails on warnings even with .cargo/audit.toml ignoring
+        # the two unreachable lock-only optional sqlx driver advisories.
         continue-on-error: true
 
   build-and-push:

@@ -416,23 +416,70 @@ fn is_skip_section_for_concept_flow(heading: &str) -> bool {
         || lower.contains("uebungsaufgabe")
 }
 
-fn split_table_row(row: &str) -> Vec<String> {
-    let inner = row.trim().trim_start_matches('|').trim_end_matches('|');
-    let mut cells = Vec::new();
-    let mut cur = String::new();
-    let mut escaped = false;
-    for ch in inner.chars() {
-        if escaped {
-            // ONLY unescape `\|` -> `|`; preserve ALL LaTeX backslashes (`\text{CO}_2`, `\frac`, `\mu`, etc.)!
-            if ch != '|' {
-                cur.push('\\');
-            }
-            cur.push(ch);
-            escaped = false;
+/// Mirror of the frontend `findTableMathClose`: locate the closing delimiter of
+/// inline (`$...$`) or display (`$$...$$`) math so pipes inside LaTeX
+/// (`$\ln|x|$`, `$P(A|B)$`) do not split a table cell.
+fn find_table_math_close(chars: &[char], start: usize, display: bool) -> Option<usize> {
+    let mut i = start;
+    while i < chars.len() {
+        if chars[i] == '\\' {
+            i += 2;
             continue;
         }
-        if ch == '\\' {
-            escaped = true;
+        if display {
+            if chars[i] == '$' && chars.get(i + 1) == Some(&'$') {
+                return Some(i);
+            }
+        } else if chars[i] == '$' {
+            if chars.get(i + 1) == Some(&'$') {
+                return None;
+            }
+            if i > start && matches!(chars.get(i - 1), Some(' ') | Some('\t')) {
+                return None;
+            }
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_table_row(row: &str) -> Vec<String> {
+    let trimmed = row.trim().trim_start_matches('|').trim_end_matches('|');
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && chars.get(i + 1) == Some(&'|') {
+            // ONLY unescape `\|` -> `|`; preserve ALL other LaTeX backslashes
+            // (`\text{CO}_2`, `\frac`, `\mu`, ...).
+            cur.push('|');
+            i += 2;
+            continue;
+        }
+        if ch == '$' {
+            if chars.get(i + 1) == Some(&'$') {
+                if let Some(close) = find_table_math_close(&chars, i + 2, true) {
+                    cur.extend(&chars[i..=close + 1]);
+                    i = close + 2;
+                    continue;
+                }
+                cur.push('$');
+                cur.push('$');
+                i += 2;
+                continue;
+            }
+            if i + 1 < chars.len() && !chars[i + 1].is_whitespace() {
+                if let Some(close) = find_table_math_close(&chars, i + 1, false) {
+                    cur.extend(&chars[i..=close]);
+                    i = close + 1;
+                    continue;
+                }
+            }
+            cur.push('$');
+            i += 1;
             continue;
         }
         if ch == '|' {
@@ -441,9 +488,7 @@ fn split_table_row(row: &str) -> Vec<String> {
         } else {
             cur.push(ch);
         }
-    }
-    if escaped {
-        cur.push('\\');
+        i += 1;
     }
     cells.push(cur.trim().to_string());
     cells
@@ -1142,6 +1187,13 @@ mod tests {
         assert_eq!(row[1], r#"$\text{CO}_2$, $\text{O}_2$"#);
         assert_eq!(row[2], "[[01_Zelle|Zelle]]");
         assert_eq!(row[3], r#"$\frac{a}{b}$"#);
+        // Regression: pipes inside inline/display math must stay in the same cell.
+        let math_row = split_table_row(r#"| Stammfunktion | $\ln|x|$ | $P(A|B)$ | $5 | $10 |"#);
+        assert_eq!(math_row.len(), 5);
+        assert_eq!(math_row[1], r#"$\ln|x|$"#);
+        assert_eq!(math_row[2], r#"$P(A|B)$"#);
+        assert_eq!(math_row[3], "$5");
+        assert_eq!(math_row[4], "$10");
         assert_eq!(
             clean_podcast_title("Podcast EP08: Analysis, Differential & Integral"),
             "Analysis, Differential & Integral"

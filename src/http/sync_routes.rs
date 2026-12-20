@@ -1,9 +1,12 @@
 use crate::auth::RequireAdminSync;
-use crate::content::sync::{get_sync_status, store_media_via_store, upsert_content_batch};
+use crate::content::sync::{
+    get_sync_status, lock_media_object, store_media_via_store, upsert_content_batch,
+};
 use crate::content::SyncContentPayload;
 use crate::error::{AppError, AppResult};
-use crate::media::{validate_media_filename, EncryptObjectOutcome};
+use crate::media::{validate_media_filename, EncryptObjectOutcome, ExpectedPlaintext};
 use crate::AppState;
+use anyhow::anyhow;
 use axum::body::{to_bytes, Body};
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{header, StatusCode};
@@ -81,8 +84,15 @@ async fn sync_content(
     })))
 }
 
-/// Idempotently encrypt all existing plaintext `media_assets` objects in place.
-/// Admin-sync protected (`X-Sync-Token` or `Authorization: Bearer <SYNC_ADMIN_TOKEN>`).
+/// Idempotently migrate all existing `media_assets` objects to `PSL2` v2 encryption at rest:
+/// legacy plaintext objects are encrypted (`encrypted`), legacy `PSL1` v1 objects are
+/// decrypted and re-encrypted (`upgraded`), and `PSL2` v2 objects are skipped
+/// (`already_encrypted`). Admin-sync protected (`X-Sync-Token` or
+/// `Authorization: Bearer <SYNC_ADMIN_TOKEN>`).
+///
+/// Each object is processed under the same per-object transaction-scoped advisory lock
+/// (`lock_media_object`, keyed by `storage_rel_path`) used by the media upload route, so a
+/// migration read/encrypt/PUT cannot overwrite a concurrent newer upload.
 async fn encrypt_existing_media(
     State(state): State<AppState>,
     _: RequireAdminSync,
@@ -93,22 +103,44 @@ async fn encrypt_existing_media(
         ));
     }
 
-    let rows = sqlx::query("SELECT storage_rel_path FROM media_assets ORDER BY storage_rel_path")
-        .fetch_all(&state.pool)
-        .await?;
-    let mut paths: Vec<String> = Vec::with_capacity(rows.len());
+    let rows = sqlx::query(
+        "SELECT storage_rel_path, byte_size, sha256_hex FROM media_assets ORDER BY storage_rel_path",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    let mut items: Vec<(String, ExpectedPlaintext)> = Vec::with_capacity(rows.len());
     for row in rows {
-        paths.push(row.try_get::<String, _>("storage_rel_path")?);
+        let rel_path: String = row.try_get("storage_rel_path")?;
+        let byte_size: i64 = row.try_get("byte_size")?;
+        let byte_size = u64::try_from(byte_size)
+            .map_err(|_| AppError::Internal(anyhow!("negative media byte_size")))?;
+        let sha256_hex: String = row.try_get("sha256_hex")?;
+        items.push((
+            rel_path,
+            ExpectedPlaintext {
+                byte_size,
+                sha256_hex,
+            },
+        ));
     }
-    let scanned = paths.len();
+    let scanned = items.len();
 
+    let pool = state.pool.clone();
     let store = state.media_store.clone();
     let results: Vec<(String, AppResult<EncryptObjectOutcome>)> =
-        futures::stream::iter(paths.into_iter().map(|rel_path| {
+        futures::stream::iter(items.into_iter().map(|(rel_path, expected)| {
+            let pool = pool.clone();
             let store = store.clone();
             async move {
-                let outcome = store.encrypt_plaintext_object(&rel_path).await;
-                (rel_path, outcome)
+                let result = async {
+                    let mut tx = pool.begin().await?;
+                    lock_media_object(&mut tx, &rel_path).await?;
+                    let outcome = store.migrate_object(&rel_path, &expected).await?;
+                    tx.commit().await?;
+                    Ok::<EncryptObjectOutcome, AppError>(outcome)
+                }
+                .await;
+                (rel_path, result)
             }
         }))
         .buffer_unordered(MEDIA_MIGRATION_CONCURRENCY)
@@ -116,6 +148,7 @@ async fn encrypt_existing_media(
         .await;
 
     let mut encrypted = 0usize;
+    let mut upgraded = 0usize;
     let mut already_encrypted = 0usize;
     let mut failed = 0usize;
     let mut plaintext_bytes = 0u64;
@@ -132,9 +165,17 @@ async fn encrypt_existing_media(
                 plaintext_bytes += p;
                 ciphertext_bytes += c;
             }
+            Ok(EncryptObjectOutcome::Upgraded {
+                plaintext_bytes: p,
+                ciphertext_bytes: c,
+            }) => {
+                upgraded += 1;
+                plaintext_bytes += p;
+                ciphertext_bytes += c;
+            }
             Err(e) => {
                 failed += 1;
-                tracing::warn!(%rel_path, error = %e, "failed encrypting legacy media object");
+                tracing::warn!(%rel_path, error = %e, "failed migrating media object to PSL2 v2");
                 if errors.len() < 20 {
                     errors.push(json!({ "rel_path": rel_path, "error": e.to_string() }));
                 }
@@ -145,6 +186,7 @@ async fn encrypt_existing_media(
     Ok(Json(json!({
         "scanned": scanned,
         "encrypted": encrypted,
+        "upgraded": upgraded,
         "already_encrypted": already_encrypted,
         "failed": failed,
         "plaintext_bytes_encrypted": plaintext_bytes,
@@ -222,8 +264,11 @@ async fn sync_media(
         AppError::PayloadTooLarge(format!("media file exceeds {max_bytes} bytes limit"))
     })?;
 
+    let storage_rel = format!("{kind}/{filename}");
+    let mut tx = state.pool.begin().await?;
+    lock_media_object(&mut tx, &storage_rel).await?;
     let sha256 = store_media_via_store(
-        &state.pool,
+        &mut tx,
         state.media_store.as_ref(),
         &kind,
         &filename,
@@ -231,6 +276,7 @@ async fn sync_media(
         &body,
     )
     .await?;
+    tx.commit().await?;
 
     Ok((
         StatusCode::OK,

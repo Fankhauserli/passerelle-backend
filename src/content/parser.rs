@@ -1408,6 +1408,7 @@ pub fn parse_vault_with_supplements(
         payload: SyncContentPayload {
             sync_batch_id: Uuid::new_v4(),
             prune_missing: false,
+            force_resync: false,
             subjects,
             documents,
             objectives,

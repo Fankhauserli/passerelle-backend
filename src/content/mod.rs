@@ -139,6 +139,10 @@ pub struct SyncContentPayload {
     pub sync_batch_id: Uuid,
     #[serde(default)]
     pub prune_missing: bool,
+    /// Re-upsert every document even if its `content_hash` matches (used after
+    /// parser changes such as the math-aware table splitter).
+    #[serde(default)]
+    pub force_resync: bool,
     pub subjects: Vec<SubjectSpec>,
     pub documents: Vec<DocumentPayload>,
     pub objectives: Vec<ObjectivePayload>,

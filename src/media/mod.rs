@@ -12,7 +12,10 @@ use std::sync::OnceLock;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
-pub use crypto::{MediaEncryptionKey, DEFAULT_CHUNK_SIZE, HEADER_LEN, MAGIC};
+pub use crypto::{
+    MediaEncryptionKey, DEFAULT_CHUNK_SIZE, FORMAT_VERSION, HEADER_LEN, MAGIC, MAX_CHUNK_SIZE,
+    MIN_CHUNK_SIZE,
+};
 pub use encrypted::EncryptedMediaStore;
 pub use s3::{S3Config, S3MediaStore};
 
@@ -165,13 +168,29 @@ pub struct MediaStream {
     pub is_partial: bool,
     pub content_length: u64,
     pub content_range: Option<String>,
+    /// Full plaintext (or raw storage object) length, independent of the requested range.
+    pub total_length: u64,
 }
 
-/// Result of migrating one legacy plaintext object to chunked-AEAD encryption at rest.
+/// Expected plaintext metadata from `media_assets`, used to verify migration output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedPlaintext {
+    pub byte_size: u64,
+    pub sha256_hex: String,
+}
+
+/// Result of migrating one stored media object to `PSL2` v2 encryption at rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncryptObjectOutcome {
+    /// Object is already a valid `PSL2` v2 container.
     AlreadyEncrypted,
+    /// Legacy plaintext object was encrypted as `PSL2` v2.
     Encrypted {
+        plaintext_bytes: u64,
+        ciphertext_bytes: u64,
+    },
+    /// Legacy `PSL1` v1 container was decrypted and re-encrypted as `PSL2` v2.
+    Upgraded {
         plaintext_bytes: u64,
         ciphertext_bytes: u64,
     },
@@ -195,9 +214,14 @@ pub trait MediaStore: Send + Sync {
         false
     }
 
-    /// Encrypt one existing object in place if it is still legacy plaintext.
-    /// Stores without encryption at rest return `Conflict`.
-    async fn encrypt_plaintext_object(&self, _rel_path: &str) -> AppResult<EncryptObjectOutcome> {
+    /// Migration-only: encrypt a legacy plaintext object to `PSL2` v2, upgrade a legacy
+    /// `PSL1` v1 object to `PSL2` v2, or report an already-v2 object. Stores without
+    /// encryption at rest return `Conflict`.
+    async fn migrate_object(
+        &self,
+        _rel_path: &str,
+        _expected: &ExpectedPlaintext,
+    ) -> AppResult<EncryptObjectOutcome> {
         Err(AppError::Conflict(
             "media encryption at rest is not enabled".into(),
         ))
@@ -288,6 +312,7 @@ impl MediaStore for LocalMediaStore {
                 is_partial: true,
                 content_length: range.len(),
                 content_range: Some(format!("bytes {}-{}/{}", range.start, range.end, total_len)),
+                total_length: total_len,
             })
         } else {
             let stream = ReaderStream::with_capacity(file, 64 * 1024);
@@ -296,6 +321,7 @@ impl MediaStore for LocalMediaStore {
                 is_partial: false,
                 content_length: total_len,
                 content_range: None,
+                total_length: total_len,
             })
         }
     }

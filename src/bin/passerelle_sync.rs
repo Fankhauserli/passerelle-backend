@@ -23,6 +23,11 @@ struct Args {
     #[arg(long, default_value_t = false)]
     dry_run: bool,
 
+    /// Re-upsert all documents even when their content hash is unchanged
+    /// (use after parser changes so stored structured_json is regenerated)
+    #[arg(long, default_value_t = false)]
+    force: bool,
+
     /// Base URL of passerelle-backend (e.g. https://passerelle.voyagera.ch)
     #[arg(long, env = "PASSERELLE_API_URL")]
     api_url: Option<String>,
@@ -46,7 +51,8 @@ async fn main() -> Result<()> {
     if let Some(sdir) = effective_supplements {
         println!("Including supplements: {}", sdir.display());
     }
-    let parsed = parse_vault_with_supplements(&args.vault, effective_supplements)?;
+    let mut parsed = parse_vault_with_supplements(&args.vault, effective_supplements)?;
+    parsed.payload.force_resync = args.force;
     let s = &parsed.stats;
 
     let total_mins = s.total_audio_seconds / 60;

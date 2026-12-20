@@ -120,6 +120,19 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
+/// Parse `Content-Range: bytes */<total>` from a 416 response.
+fn parse_unsatisfied_range_total(value: &str) -> Option<u64> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let total = rest.strip_prefix("*/")?;
+    total.trim().parse::<u64>().ok()
+}
+
+/// Parse the total size from `Content-Range: bytes <start>-<end>/<total>`.
+fn parse_content_range_total(value: &str) -> Option<u64> {
+    let (_, total) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
+    total.trim().parse::<u64>().ok()
+}
+
 #[async_trait]
 impl MediaStore for S3MediaStore {
     fn backend_name(&self) -> &'static str {
@@ -180,7 +193,9 @@ impl MediaStore for S3MediaStore {
             .header(header::AUTHORIZATION, &auth);
 
         if let Some(range) = range_header {
-            // Validate byte-range syntax before forwarding to S3 (prevents malformed/oversized range abuse)
+            // Validate byte-range syntax before forwarding to S3 (prevents malformed/oversized range abuse).
+            // Callers serving media parse client ranges against the plaintext total first; this guard
+            // is internal, so reject malformed syntax as BadRequest instead of emitting a bogus 416.
             let trimmed = range.trim();
             if !trimmed.starts_with("bytes=")
                 || trimmed.len() > 64
@@ -188,7 +203,7 @@ impl MediaStore for S3MediaStore {
                     .bytes()
                     .all(|b| b.is_ascii_digit() || b == b'-')
             {
-                return Err(AppError::RangeNotSatisfiable(0));
+                return Err(AppError::BadRequest("invalid media range header".into()));
             }
             req = req.header(header::RANGE, trimmed);
         }
@@ -200,7 +215,17 @@ impl MediaStore for S3MediaStore {
 
         match resp.status() {
             StatusCode::NOT_FOUND => Err(AppError::NotFound("media object not found".into())),
-            StatusCode::RANGE_NOT_SATISFIABLE => Err(AppError::RangeNotSatisfiable(0)),
+            StatusCode::RANGE_NOT_SATISFIABLE => {
+                // Prefer the object's real total from `Content-Range: bytes */<total>`;
+                // fall back to 0 only if the backend omits/mangles the header.
+                let total = resp
+                    .headers()
+                    .get(header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_unsatisfied_range_total)
+                    .unwrap_or(0);
+                Err(AppError::RangeNotSatisfiable(total))
+            }
             status if status == StatusCode::OK || status == StatusCode::PARTIAL_CONTENT => {
                 let is_partial = status == StatusCode::PARTIAL_CONTENT;
                 let content_range = resp
@@ -214,12 +239,17 @@ impl MediaStore for S3MediaStore {
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(0);
+                let total_length = content_range
+                    .as_deref()
+                    .and_then(parse_content_range_total)
+                    .unwrap_or(content_length);
                 let body = Body::from_stream(resp.bytes_stream());
                 Ok(MediaStream {
                     body,
                     is_partial,
                     content_length,
                     content_range,
+                    total_length,
                 })
             }
             status => {
@@ -285,21 +315,29 @@ mod tests {
                         if let Some(range) =
                             headers.get(header::RANGE).and_then(|v| v.to_str().ok())
                         {
-                            if let Ok(Some(br)) =
-                                crate::media::parse_range_header(range, data.len() as u64)
-                            {
-                                let slice = data[br.start as usize..=br.end as usize].to_vec();
-                                out_h.insert(
-                                    header::CONTENT_RANGE,
-                                    format!("bytes {}-{}/{}", br.start, br.end, data.len())
-                                        .parse()
-                                        .unwrap(),
-                                );
-                                out_h.insert(
-                                    header::CONTENT_LENGTH,
-                                    slice.len().to_string().parse().unwrap(),
-                                );
-                                return (StatusCode::PARTIAL_CONTENT, out_h, slice);
+                            match crate::media::parse_range_header(range, data.len() as u64) {
+                                Ok(Some(br)) => {
+                                    let slice = data[br.start as usize..=br.end as usize].to_vec();
+                                    out_h.insert(
+                                        header::CONTENT_RANGE,
+                                        format!("bytes {}-{}/{}", br.start, br.end, data.len())
+                                            .parse()
+                                            .unwrap(),
+                                    );
+                                    out_h.insert(
+                                        header::CONTENT_LENGTH,
+                                        slice.len().to_string().parse().unwrap(),
+                                    );
+                                    return (StatusCode::PARTIAL_CONTENT, out_h, slice);
+                                }
+                                Ok(None) => {}
+                                Err(_) => {
+                                    out_h.insert(
+                                        header::CONTENT_RANGE,
+                                        format!("bytes */{}", data.len()).parse().unwrap(),
+                                    );
+                                    return (StatusCode::RANGE_NOT_SATISFIABLE, out_h, Vec::new());
+                                }
                             }
                         }
                         out_h.insert(
@@ -349,8 +387,40 @@ mod tests {
             .unwrap();
         assert!(stream.is_partial);
         assert_eq!(stream.content_range.as_deref(), Some("bytes 2-5/16"));
+        assert_eq!(stream.total_length, 16);
         let bytes = stream.body.collect().await.unwrap().to_bytes();
         assert_eq!(&bytes[..], b"2345");
+
+        // Unsatisfiable range preserves the real object total from Content-Range.
+        match s3
+            .get_object("audio/EP01_Test.mp3", Some("bytes=16-20"))
+            .await
+        {
+            Err(AppError::RangeNotSatisfiable(total)) => assert_eq!(total, 16),
+            Ok(_) => panic!("expected RangeNotSatisfiable(16)"),
+            Err(e) => panic!("expected RangeNotSatisfiable(16), got {e}"),
+        }
+        // Malformed internal range syntax is rejected before forwarding (never a bogus 416 total).
+        assert!(matches!(
+            s3.get_object("audio/EP01_Test.mp3", Some("bytes=abc"))
+                .await,
+            Err(AppError::BadRequest(_))
+        ));
+
+        // Zero-byte object probe returns 416 with total 0 from the backend.
+        s3.put_object("diagrams/Empty.png", "image/png", b"")
+            .await
+            .unwrap();
+        match s3
+            .get_object("diagrams/Empty.png", Some("bytes=0-40"))
+            .await
+        {
+            Err(AppError::RangeNotSatisfiable(total)) => assert_eq!(total, 0),
+            other => panic!(
+                "expected RangeNotSatisfiable(0), got {}",
+                other.map(|s| s.content_length).unwrap_or(u64::MAX)
+            ),
+        }
 
         // Reject traversal key before sending any HTTP request
         assert!(s3
@@ -365,30 +435,36 @@ mod tests {
 
     #[tokio::test]
     async fn encrypted_store_over_s3_mock_encrypts_at_rest_and_serves_plaintext_ranges() {
+        use crate::media::ExpectedPlaintext;
+
         let (endpoint, bucket) = spawn_mock_s3().await;
         let raw_s3 = S3MediaStore::new(s3_config(endpoint)).unwrap();
         let key = crate::media::MediaEncryptionKey::from_hex(&"5a".repeat(32)).unwrap();
-        let store = crate::media::EncryptedMediaStore::with_chunk_size(Arc::new(raw_s3), key, 1024)
-            .unwrap();
+        let chunk_size = crate::media::MIN_CHUNK_SIZE;
+        let store =
+            crate::media::EncryptedMediaStore::with_chunk_size(Arc::new(raw_s3), key, chunk_size)
+                .unwrap();
         assert_eq!(store.backend_name(), "s3+encrypted");
 
-        let payload: Vec<u8> = (0..(1024 * 2 + 200)).map(|i| (i % 251) as u8).collect();
+        let c = chunk_size as usize;
+        let payload: Vec<u8> = (0..(c * 2 + 200)).map(|i| (i % 251) as u8).collect();
         store
             .put_object("audio/EP02_Enc.mp3", "audio/mpeg", &payload)
             .await
             .unwrap();
 
-        // Raw S3 object is ciphertext with magic, never plaintext bytes.
+        // Raw S3 object is ciphertext with PSL2 magic, never plaintext bytes.
         let raw = bucket
             .lock()
             .unwrap()
             .get("audio/EP02_Enc.mp3")
             .cloned()
             .unwrap();
-        assert_eq!(&raw[..4], b"PSL1");
+        assert_eq!(&raw[..4], b"PSL2");
         assert_eq!(
             raw.len() as u64,
-            crate::media::crypto::Layout::encrypted_size_for(payload.len() as u64, 1024).unwrap()
+            crate::media::crypto::Layout::encrypted_size_for(payload.len() as u64, chunk_size)
+                .unwrap()
         );
         assert!(!raw.windows(payload.len()).any(|w| w == payload.as_slice()));
 
@@ -396,6 +472,7 @@ mod tests {
         let stream = store.get_object("audio/EP02_Enc.mp3", None).await.unwrap();
         assert!(!stream.is_partial);
         assert_eq!(stream.content_length, payload.len() as u64);
+        assert_eq!(stream.total_length, payload.len() as u64);
         assert!(stream.content_range.is_none());
         assert_eq!(
             stream.body.collect().await.unwrap().to_bytes().to_vec(),
@@ -403,32 +480,70 @@ mod tests {
         );
 
         // Range GET spanning chunk boundaries via SigV4 Range GETs.
+        let start = c - 500;
+        let end = c + 500;
         let stream = store
-            .get_object("audio/EP02_Enc.mp3", Some("bytes=1000-2100"))
+            .get_object("audio/EP02_Enc.mp3", Some(&format!("bytes={start}-{end}")))
             .await
             .unwrap();
         assert!(stream.is_partial);
-        assert_eq!(stream.content_length, 1101);
+        assert_eq!(stream.content_length, (end - start + 1) as u64);
+        assert_eq!(stream.total_length, payload.len() as u64);
         assert_eq!(
             stream.content_range.as_deref(),
-            Some(format!("bytes 1000-2100/{}", payload.len()).as_str())
+            Some(format!("bytes {start}-{end}/{}", payload.len()).as_str())
         );
         assert_eq!(
             stream.body.collect().await.unwrap().to_bytes().to_vec(),
-            payload[1000..=2100]
+            payload[start..=end]
         );
 
-        // Legacy plaintext object already in the bucket is still served unchanged.
-        bucket.lock().unwrap().insert(
-            "diagrams/Legacy.png".to_string(),
-            b"\x89PNG legacy".to_vec(),
+        // Legacy plaintext object already in the bucket is refused by strict reads, then
+        // upgraded to PSL2 v2 by migration and served as plaintext ranges.
+        let legacy = b"\x89PNG legacy".to_vec();
+        bucket
+            .lock()
+            .unwrap()
+            .insert("diagrams/Legacy.png".to_string(), legacy.clone());
+        assert!(matches!(
+            store
+                .get_object("diagrams/Legacy.png", Some("bytes=0-3"))
+                .await,
+            Err(AppError::Internal(_))
+        ));
+        let expected = ExpectedPlaintext {
+            byte_size: legacy.len() as u64,
+            sha256_hex: hex::encode(Sha256::digest(&legacy)),
+        };
+        let outcome = store
+            .migrate_object("diagrams/Legacy.png", &expected)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            crate::media::EncryptObjectOutcome::Encrypted {
+                plaintext_bytes: legacy.len() as u64,
+                ciphertext_bytes: crate::media::crypto::Layout::encrypted_size_for(
+                    legacy.len() as u64,
+                    chunk_size
+                )
+                .unwrap(),
+            }
         );
+        let raw = bucket
+            .lock()
+            .unwrap()
+            .get("diagrams/Legacy.png")
+            .cloned()
+            .unwrap();
+        assert_eq!(&raw[..4], b"PSL2");
         let stream = store
             .get_object("diagrams/Legacy.png", Some("bytes=0-3"))
             .await
             .unwrap();
         assert!(stream.is_partial);
         assert_eq!(stream.content_length, 4);
+        assert_eq!(stream.total_length, legacy.len() as u64);
         assert_eq!(
             stream.body.collect().await.unwrap().to_bytes().to_vec(),
             b"\x89PNG"

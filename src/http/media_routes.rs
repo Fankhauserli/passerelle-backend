@@ -2,6 +2,7 @@ use crate::auth::RequireUser;
 use crate::error::{AppError, AppResult};
 use crate::media::validate_media_filename;
 use crate::AppState;
+use anyhow::anyhow;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -44,7 +45,7 @@ async fn serve_media(
 
     let row = sqlx::query(
         r#"
-        SELECT storage_rel_path, mime_type, sha256_hex
+        SELECT storage_rel_path, mime_type, sha256_hex, byte_size
         FROM media_assets
         WHERE filename = $1 AND media_type = $2
         "#,
@@ -63,6 +64,9 @@ async fn serve_media(
         .try_get::<String, _>("mime_type")
         .unwrap_or_else(|_| default_mime.to_string());
     let sha256_hex: String = row.try_get("sha256_hex")?;
+    let byte_size: i64 = row.try_get("byte_size")?;
+    let expected_total_length = u64::try_from(byte_size)
+        .map_err(|_| AppError::Internal(anyhow!("media_assets.byte_size is negative")))?;
     let etag = format!("\"{sha256_hex}\"");
 
     // ETag conditional request
@@ -87,6 +91,9 @@ async fn serve_media(
 
     let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
     let stream = state.media_store.get_object(&rel_path, range_hdr).await?;
+    // Defense-in-depth against truncation/corruption: the decrypted plaintext total must
+    // match the authenticated media_assets metadata before any bytes are served.
+    verify_media_total_length(&rel_path, expected_total_length, stream.total_length)?;
 
     let status = if stream.is_partial {
         StatusCode::PARTIAL_CONTENT
@@ -109,4 +116,42 @@ async fn serve_media(
 
     resp.body(stream.body)
         .map_err(|e| AppError::Internal(e.into()))
+}
+
+fn verify_media_total_length(rel_path: &str, expected: u64, actual: u64) -> AppResult<()> {
+    if actual != expected {
+        tracing::warn!(
+            %rel_path,
+            expected,
+            actual,
+            "media plaintext length does not match media_assets.byte_size; refusing to serve"
+        );
+        return Err(AppError::Internal(anyhow!(
+            "media object length does not match media_assets metadata"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_total_length_mismatch_fails_closed() {
+        assert!(verify_media_total_length("audio/a.mp3", 100, 100).is_ok());
+        assert!(verify_media_total_length("audio/a.mp3", 0, 0).is_ok());
+        assert!(matches!(
+            verify_media_total_length("audio/a.mp3", 100, 99),
+            Err(AppError::Internal(_))
+        ));
+        assert!(matches!(
+            verify_media_total_length("audio/a.mp3", 100, 101),
+            Err(AppError::Internal(_))
+        ));
+        assert!(matches!(
+            verify_media_total_length("audio/a.mp3", 100, 0),
+            Err(AppError::Internal(_))
+        ));
+    }
 }
