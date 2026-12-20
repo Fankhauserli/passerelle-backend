@@ -547,6 +547,108 @@ fn parse_concept_item(line: &str) -> Option<(String, String)> {
     Some((term, desc))
 }
 
+/// Lower-case particles that may legitimately appear inside a proper name or
+/// institution (`Johann Wolfgang von Goethe`, `Bundesrat der Schweiz`).
+const ATTRIBUTION_PARTICLES: &[&str] = &[
+    "von", "van", "de", "del", "della", "den", "der", "des", "dem", "die", "das", "di", "da", "du",
+    "la", "le", "les", "ten", "ter", "zu", "zur", "zum", "and", "of", "the",
+];
+
+fn attribution_characters_valid(candidate: &str) -> bool {
+    let chars: Vec<char> = candidate.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch.is_alphanumeric() || ch.is_whitespace() || matches!(ch, '-' | '\'' | '’') {
+            continue;
+        }
+        if ch == '.' {
+            // Allow initials such as `J. S. Mill`, never a sentence-ending dot
+            // or the abbreviation dot in `Art. 1`.
+            let prev_upper = i > 0 && chars[i - 1].is_uppercase();
+            let followed_by_space = matches!(chars.get(i + 1), Some(next) if next.is_whitespace());
+            if prev_upper && followed_by_space {
+                continue;
+            }
+        }
+        return false;
+    }
+    true
+}
+
+/// Decide whether the text after a dash (or on a standalone attribution line)
+/// really looks like an author/source name rather than a prose continuation.
+///
+/// The old parser split on any `" – "` and treated everything after it as an
+/// attribution, which turned sentence tails such as
+/// `… Mitteln – nötigenfalls durch **Truppenaufgebot**.` into a bogus author.
+/// Keep this deliberately conservative:
+/// - short (1–6 words, 2–80 chars),
+/// - no sentence/prose punctuation or Markdown/math delimiters,
+/// - every word looks like a name part (capitalised, numeric or a known
+///   lower-case particle).
+fn looks_like_attribution(candidate: &str) -> bool {
+    let candidate = candidate.trim();
+    let char_count = candidate.chars().count();
+    if !(2..=80).contains(&char_count) {
+        return false;
+    }
+    let words: Vec<&str> = candidate.split_whitespace().collect();
+    if words.is_empty() || words.len() > 6 {
+        return false;
+    }
+    if candidate.ends_with(['-', '\'', '’']) || !attribution_characters_valid(candidate) {
+        return false;
+    }
+    words.iter().all(|word| {
+        let first = match word.chars().next() {
+            Some(ch) => ch,
+            None => return false,
+        };
+        if first.is_uppercase() || first.is_numeric() {
+            return true;
+        }
+        let lower = word.trim_matches(['.', '-', '\'', '’']).to_lowercase();
+        ATTRIBUTION_PARTICLES.contains(&lower.as_str())
+    })
+}
+
+/// Split a trailing inline attribution (`… — Immanuel Kant`, `… – Autor`,
+/// `… -- Goethe`). Inspect dashes from right to left and only accept the split
+/// when the suffix passes [`looks_like_attribution`].
+fn split_inline_attribution(joined: &str) -> (&str, Option<&str>) {
+    let mut delimiters: Vec<(usize, usize)> = Vec::new();
+    for delim in [" — ", " – ", " -- "] {
+        let mut offset = 0;
+        while let Some(found) = joined[offset..].find(delim) {
+            let pos = offset + found;
+            delimiters.push((pos, delim.len()));
+            offset = pos + delim.len();
+        }
+    }
+    delimiters.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
+    for (pos, len) in delimiters {
+        let before = joined[..pos].trim();
+        let after = joined[pos + len..].trim();
+        if !before.is_empty() && looks_like_attribution(after) {
+            return (before, Some(after));
+        }
+    }
+    (joined.trim(), None)
+}
+
+/// Strip the leading dash from a standalone attribution line (`> — Kant`).
+fn strip_attribution_line_prefix(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    for prefix in ["—", "–", "--"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return Some(rest);
+            }
+        }
+    }
+    None
+}
+
 fn parse_quote_block(lines: &[&str], start: usize) -> Option<(StructuredBlock, usize)> {
     let first = lines[start].trim_start();
     if !first.starts_with('>') {
@@ -573,18 +675,34 @@ fn parse_quote_block(lines: &[&str], start: usize) -> Option<(StructuredBlock, u
     if quoted.is_empty() {
         return None;
     }
-    let joined = quoted.join(" ");
-    // Split optional attribution (`— Kant`, `-- Goethe`)
-    let (text, attribution) = if let Some((t, a)) = joined.rsplit_once(" — ") {
-        (t.trim().to_string(), Some(a.trim().to_string()))
-    } else if let Some((t, a)) = joined.rsplit_once(" – ") {
-        if a.split_whitespace().count() <= 6 {
-            (t.trim().to_string(), Some(a.trim().to_string()))
-        } else {
-            (joined, None)
-        }
+
+    // `> «Quote …»` followed by a separate `> — Name` line.
+    let line_attribution = if quoted.len() >= 2 {
+        quoted
+            .last()
+            .copied()
+            .and_then(strip_attribution_line_prefix)
+            .filter(|candidate| looks_like_attribution(candidate))
+            .map(str::to_string)
     } else {
-        (joined, None)
+        None
+    };
+    let attribution = if let Some(attr) = line_attribution {
+        quoted.pop();
+        Some(attr)
+    } else {
+        None
+    };
+
+    // Keep the Markdown source (including `*…*`, `**…**`, math) untouched —
+    // the frontend renders emphasis inside LiteraryQuoteSpread.
+    let joined = quoted.join(" ");
+    let (text, attribution) = match attribution {
+        Some(attr) => (joined.trim().to_string(), Some(attr)),
+        None => {
+            let (text, attr) = split_inline_attribution(&joined);
+            (text.to_string(), attr.map(str::to_string))
+        }
     };
     Some((StructuredBlock::Quote { text, attribution }, i))
 }
@@ -1276,5 +1394,230 @@ flowchart LR
         assert!(blocks.iter().any(
             |b| matches!(b, StructuredBlock::WorkedExample { steps, .. } if steps.len() == 2)
         ));
+    }
+
+    fn collect_quotes(md: &str) -> Vec<(String, Option<String>)> {
+        parse_markdown_to_blocks(md)
+            .into_iter()
+            .filter_map(|block| match block {
+                StructuredBlock::Quote { text, attribution } => Some((text, attribution)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn quote_parser_rejects_bogus_prose_attribution() {
+        // Live block from 10_Originalquellen_und_Quellenanalyse_Training (line 144).
+        // The old parser split at " – " and produced attribution
+        // `nötigenfalls durch **Truppenaufgebot**.`
+        let md = r#"> Der Bundesrat verurteilt den Versuch einer **Minderheit**, die verfassungsmässige Ordnung durch einen Generalstreik auszuhebeln. Reformen werden im Rechtsstaat durch Gesetz und Abstimmung entschieden, nicht durch Lähmung des öffentlichen Lebens. Der Bundesrat sichert Ruhe, Ordnung und Versorgung mit allen verfassungsmässigen Mitteln – nötigenfalls durch **Truppenaufgebot**."#;
+        let quotes = collect_quotes(md);
+        assert_eq!(quotes.len(), 1);
+        assert!(
+            quotes[0].1.is_none(),
+            "prose continuation must not become an attribution: {:?}",
+            quotes[0]
+        );
+        assert!(quotes[0]
+            .0
+            .starts_with("Der Bundesrat verurteilt den Versuch einer **Minderheit**"));
+        assert!(quotes[0]
+            .0
+            .ends_with("nötigenfalls durch **Truppenaufgebot**."));
+        assert!(!quotes[0].0.contains("— nötigenfalls"));
+    }
+
+    #[test]
+    fn quote_parser_keeps_chapter10_article_markdown_and_inner_dashes() {
+        // Live block from 10_Originalquellen_und_Quellenanalyse_Training (lines 70-74).
+        let articles_md = r#"> **Art. 1:** Die Menschen werden frei und gleich an Rechten geboren und bleiben es. Soziale Unterschiede dürfen nur auf dem allgemeinen Nutzen beruhen.
+> **Art. 2:** Das Ziel jeder politischen Vereinigung ist die Erhaltung der natürlichen und unverjährbaren Rechte des Menschen. Diese Rechte sind die Freiheit, das Eigentum, die Sicherheit und der Widerstand gegen Unterdrückung.
+> **Art. 3:** Der Ursprung jeder Souveränität ruht wesentlich in der Nation. Keine Körperschaft, kein Einzelner kann eine Gewalt ausüben, die nicht ausdrücklich von ihr ausgeht.
+> **Art. 6:** Das Gesetz ist der Ausdruck des allgemeinen Willens. Alle Bürger haben das Recht, persönlich oder durch ihre Vertreter an seiner Gestaltung mitzuwirken. Es muss für alle gleich sein, ob es beschützt oder bestraft.
+> **Art. 11:** Die freie Mitteilung der Gedanken und Meinungen ist eines der kostbarsten Rechte des Menschen; jeder Bürger kann frei schreiben, reden und drucken, unter Vorbehalt der Verantwortlichkeit für den Missbrauch dieser Freiheit in den durch das Gesetz bestimmten Fällen."#;
+        let quotes = collect_quotes(articles_md);
+        assert_eq!(quotes.len(), 1);
+        assert!(quotes[0].1.is_none());
+        assert!(quotes[0].0.starts_with("**Art. 1:** Die Menschen"));
+        assert!(quotes[0].0.contains("**Art. 2:**"));
+        assert!(quotes[0].0.contains("**Art. 11:**"));
+        assert!(quotes[0]
+            .0
+            .ends_with("in den durch das Gesetz bestimmten Fällen."));
+
+        // Live block from lines 98-103: an en dash inside `Art. 29/31
+        // (Wirtschaft – Paraphrase)` must not be mistaken for an attribution.
+        let federal_md = r#"> **Art. 3 (Bundesstaat):** Die Kantone sind souverän, soweit ihre Souveränität nicht durch die Bundesverfassung beschränkt ist, und üben alle Rechte aus, welche nicht der Bundesgewalt übertragen sind.
+> **Art. 4 (Rechtsgleichheit):** Alle Schweizer sind vor dem Gesetze gleich. Es gibt keine Unterthanenverhältnisse, keine Vorrechte des Orts, der Geburt, der Familien oder Personen.
+> **Art. 29/31 (Wirtschaft – Paraphrase):** Freier Kauf, Verkauf und Durchfuhr von Waren im ganzen Land; Binnenzölle fallen weg, ein gemeinsamer Aussenzoll entsteht.
+> **Art. 41 (Niederlassung, Auszug):** Der Bund gewährleistet allen Schweizern, welche einer der **christlichen Konfessionen** angehören, freie Niederlassung.
+> **Art. 44 (Glaube, Auszug):** Die freie Ausübung des Gottesdienstes ist den anerkannten christlichen Konfessionen gewährleistet.
+> **Art. 58 (Auszug):** Der Orden der **Jesuiten** und die ihm affiliirten Gesellschaften dürfen in keinem Theile der Schweiz Aufnahme finden."#;
+        let quotes = collect_quotes(federal_md);
+        assert_eq!(quotes.len(), 1);
+        assert!(quotes[0].1.is_none());
+        assert!(quotes[0].0.starts_with("**Art. 3 (Bundesstaat):**"));
+        assert!(quotes[0]
+            .0
+            .contains("**Art. 29/31 (Wirtschaft – Paraphrase):**"));
+        assert!(quotes[0].0.contains("**christlichen Konfessionen**"));
+        assert!(quotes[0].0.contains("**Jesuiten**"));
+
+        // Live block from lines 132-140: bold `**Proporz**` etc. survive intact.
+        let demands_md = r#"> 1. Neuwahl des Nationalrates nach **Proporz**.
+> 2. Aktives und passives **Frauenstimmrecht**.
+> 3. Allgemeine Arbeitspflicht.
+> 4. **48-Stunden-Woche** in allen Betrieben.
+> 5. Reorganisation der Armee zum **Volksheer**.
+> 6. Sicherung der Lebensmittelversorgung mit den Bauern.
+> 7. **Alters- und Invalidenversicherung (AHV)**.
+> 8. Staatsmonopole für Import und Export.
+> 9. **Tilgung aller Staatsschulden** durch die Besitzenden."#;
+        let quotes = collect_quotes(demands_md);
+        assert_eq!(quotes.len(), 1);
+        assert!(quotes[0].1.is_none());
+        assert!(quotes[0]
+            .0
+            .starts_with("1. Neuwahl des Nationalrates nach **Proporz**."));
+        assert!(quotes[0]
+            .0
+            .contains("**Alters- und Invalidenversicherung (AHV)**"));
+        assert!(quotes[0].0.ends_with("durch die Besitzenden."));
+
+        // Live block from line 172: the dash in `Schweiz – Zweiter Weltkrieg`
+        // is part of the name, not an attribution separator.
+        let uek_md = r#"> Die Unabhängige Expertenkommission Schweiz – Zweiter Weltkrieg (UEK) hält fest, dass die restriktive Flüchtlingspolitik nicht allein mit Bedrohung oder Überfüllung erklärbar ist. Bereits 1938 war der **J-Stempel** in deutschen Pässen unter Schweizer Mitwirkung eingeführt worden, um jüdische Geflüchtete abweisen zu können. Ab August 1942 galten Flüchtlinge «nur aus Rassengründen» nicht als politische Flüchtlinge; rund **20'000 Menschen** wurden zurückgewiesen, ca. **51'000 zivile Flüchtlinge** (davon rund 21'000 Jüdinnen und Juden) aufgenommen. Zudem dokumentiert die UEK enge **wirtschaftliche Verflechtungen** mit den Achsenmächten (Rüstungsexporte, Alpentransit, **Raubgold**-Käufe der Nationalbank)."#;
+        let quotes = collect_quotes(uek_md);
+        assert_eq!(quotes.len(), 1);
+        assert!(quotes[0].1.is_none());
+        assert!(quotes[0]
+            .0
+            .contains("Expertenkommission Schweiz – Zweiter Weltkrieg (UEK)"));
+        assert!(quotes[0].0.contains("**J-Stempel**"));
+        assert!(quotes[0]
+            .0
+            .ends_with("**Raubgold**-Käufe der Nationalbank)."));
+    }
+
+    #[test]
+    fn quote_parser_preserves_chapter04_italic_guillemet() {
+        // Live block from 04_Reaktionskinetik_Energetik_und_Gleichgewicht (line 115).
+        let md = r#"> *«Übt man auf ein im Gleichgewicht befindliches System einen äusseren Zwang aus (Änderung von Konzentration, Druck oder Temperatur), so verschiebt sich das Gleichgewicht so, dass es dem Zwang ausweicht.»*"#;
+        let quotes = collect_quotes(md);
+        assert_eq!(quotes.len(), 1);
+        assert!(quotes[0].1.is_none());
+        assert_eq!(
+            quotes[0].0,
+            "*«Übt man auf ein im Gleichgewicht befindliches System einen äusseren Zwang aus (Änderung von Konzentration, Druck oder Temperatur), so verschiebt sich das Gleichgewicht so, dass es dem Zwang ausweicht.»*"
+        );
+    }
+
+    #[test]
+    fn quote_parser_preserves_chapter06_prose_markdown() {
+        // Live prose lines from 06_Sprachreflexion_Rhetorik_und_Stilistik
+        // (lines 59-64). Raw Markdown emphasis must survive untouched for the
+        // frontend renderer.
+        let md = r#"1. **Nebensätze immer abtrennen:** Jeder Nebensatz (eingeleitet durch *weil, dass, obwohl, wenn, während, als, ob* oder Relativpronomen *der/die/das, welcher*) wird durch Komma(s) vom Hauptsatz getrennt. *Eingeschobener Nebensatz = **zwei** Kommas!*
+   - *Beispiel:* Der Text**,** den wir gestern lasen**,** überzeugt durch klare Logik.
+2. **Infinitivgruppen mit `zu`:** Ein Komma steht **zwingend**, wenn die Infinitivgruppe:
+   - mit ***um, ohne, statt, anstatt, ausser, als*** eingeleitet wird (*Er lernt**,** **um** die Prüfung zu bestehen.*),
+   - von einem **Nomen** abhängt (*Die Angst**,** zu scheitern**,** hemmt ihn.*),
+   - durch ein **Verweiswort** (*es, daran, darauf, dazu*) angekündigt wird (*Er hofft **darauf****,** bald zu studieren.*)."#;
+        let blocks = parse_markdown_to_blocks(md);
+        assert_eq!(blocks.len(), 1);
+        let prose = match &blocks[0] {
+            StructuredBlock::Prose { markdown } => markdown,
+            other => panic!("expected prose, got {other:?}"),
+        };
+        assert!(
+            prose.contains("Der Text**,** den wir gestern lasen**,** überzeugt durch klare Logik.")
+        );
+        assert!(prose.contains("*Er lernt**,** **um** die Prüfung zu bestehen.*"));
+        assert!(prose.contains("*Die Angst**,** zu scheitern**,** hemmt ihn.*"));
+        assert!(prose.contains("*Er hofft **darauf****,** bald zu studieren.*"));
+    }
+
+    #[test]
+    fn quote_parser_supports_true_attributions() {
+        // Inline em dash after a guillemet quote.
+        let quotes = collect_quotes(
+            "> «Sapere aude! Habe Mut, dich deines eigenen Verstandes zu bedienen.» — Immanuel Kant",
+        );
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(
+            quotes[0].0,
+            "«Sapere aude! Habe Mut, dich deines eigenen Verstandes zu bedienen.»"
+        );
+        assert_eq!(quotes[0].1.as_deref(), Some("Immanuel Kant"));
+
+        // Inline en dash with italic quote Markdown preserved.
+        let quotes = collect_quotes(
+            "> *«Die Freiheit ist immer die Freiheit des Andersdenkenden.»* – Autor",
+        );
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(
+            quotes[0].0,
+            "*«Die Freiheit ist immer die Freiheit des Andersdenkenden.»*"
+        );
+        assert_eq!(quotes[0].1.as_deref(), Some("Autor"));
+
+        // Multi-line quote with attribution on its own `— Name` line.
+        let quotes = collect_quotes(
+            "> *«Denk ich an Deutschland in der Nacht,\n> dann bin ich um den Schlaf gebracht.»*\n> — Heinrich Heine",
+        );
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(
+            quotes[0].0,
+            "*«Denk ich an Deutschland in der Nacht, dann bin ich um den Schlaf gebracht.»*"
+        );
+        assert_eq!(quotes[0].1.as_deref(), Some("Heinrich Heine"));
+
+        // Multi-line quote with a standalone en dash attribution line.
+        let quotes = collect_quotes("> Erster Zeileninhalt\n> zweite Zeile.\n> – Autor");
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(quotes[0].0, "Erster Zeileninhalt zweite Zeile.");
+        assert_eq!(quotes[0].1.as_deref(), Some("Autor"));
+
+        // A sentence after a dash is quote text, not an attribution.
+        let quotes = collect_quotes("> «Das ist ein Zitat.» – Das ist kein Autor.");
+        assert_eq!(quotes.len(), 1);
+        assert!(quotes[0].1.is_none());
+        assert_eq!(quotes[0].0, "«Das ist ein Zitat.» – Das ist kein Autor.");
+
+        // Live footnote from 01_Kinematik_und_Dynamik_Mechanik (line 285):
+        // math and emphasis stay intact and no bogus attribution is created.
+        let quotes = collect_quotes(
+            r#"> *(Literaturwert: $1.898 \cdot 10^{27}\text{ kg}$ – passt hervorragend!)*"#,
+        );
+        assert_eq!(quotes.len(), 1);
+        assert!(quotes[0].1.is_none());
+        assert_eq!(
+            quotes[0].0,
+            r#"*(Literaturwert: $1.898 \cdot 10^{27}\text{ kg}$ – passt hervorragend!)*"#
+        );
+    }
+
+    #[test]
+    fn quote_block_serialization_keeps_text_and_optional_attribution() {
+        let json = serde_json::to_value(StructuredBlock::Quote {
+            text: "**Art. 1:** Die Menschen werden frei und gleich an Rechten geboren.".into(),
+            attribution: None,
+        })
+        .unwrap();
+        assert_eq!(json["type"], "quote");
+        assert_eq!(
+            json["text"],
+            "**Art. 1:** Die Menschen werden frei und gleich an Rechten geboren."
+        );
+        assert!(json.get("attribution").is_none());
+
+        let json = serde_json::to_value(StructuredBlock::Quote {
+            text: "«Sapere aude!»".into(),
+            attribution: Some("Immanuel Kant".into()),
+        })
+        .unwrap();
+        assert_eq!(json["type"], "quote");
+        assert_eq!(json["attribution"], "Immanuel Kant");
     }
 }
