@@ -552,19 +552,16 @@ impl OpenSearchClient {
                     Some(s) => s,
                     None => continue,
                 };
-                let title =
-                    clean_result_title(src.get("title").and_then(Value::as_str).unwrap_or(""));
+                let kind = src.get("kind").and_then(Value::as_str).unwrap_or("chapter");
+                let raw_title = src.get("title").and_then(Value::as_str).unwrap_or("");
+                let title = clean_result_title_for_kind(kind, raw_title);
                 let body_fragments = highlight_fragments(h, "body");
                 let title_fragment = highlight_fragments(h, "title").into_iter().next();
                 let source_body = src.get("body").and_then(Value::as_str).unwrap_or("");
                 let snippet =
                     build_highlight_snippet(&body_fragments, title_fragment, source_body, &title);
                 raw_hits.push(SearchHit {
-                    kind: src
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .unwrap_or("chapter")
-                        .to_string(),
+                    kind: kind.to_string(),
                     slug: src
                         .get("slug")
                         .and_then(Value::as_str)
@@ -822,10 +819,113 @@ pub fn clean_result_title(input: &str) -> String {
     let s = bold_under_re.replace_all(&s, "$1");
     let s = italic_star_re.replace_all(&s, "$1");
     let s = italic_under_re.replace_all(&s, "$1");
-    s.replace("**", "")
+    let s = s
+        .replace("**", "")
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    strip_redundant_episode_prefix(&s)
+}
+
+/// Strip only unmistakable redundant episode labels (`Podcast EP08:`,
+/// `EP08 — Podcast EP08:`) so they are removed even for callers without kind context.
+fn strip_redundant_episode_prefix(input: &str) -> String {
+    static PREFIX_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = PREFIX_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)^(?:Podcast\s+EP\d{2}|EP\d{2}\s*[-–—]?\s*Podcast\s+EP\d{2})\s*[:–—\-]*\s*",
+        )
+        .expect("redundant episode prefix re")
+    });
+    let mut current = input.trim().to_string();
+    while re.is_match(&current) {
+        let next = re.replace(&current, "").trim().to_string();
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    if current.is_empty() {
+        input.trim().to_string()
+    } else {
+        current
+    }
+}
+
+/// Clean a podcast/transcript title for search display.
+///
+/// Mirrors the frontend `cleanPodcastTitle` helper: removes `.mp3` suffixes and underscores,
+/// strips redundant leading episode labels such as `Podcast EP08:`, `EP08 — Podcast EP08:`,
+/// `EP08 – Podcast EP08:` (repeatedly, to guard duplicate prefixes), leading two-digit chapter
+/// markers, and redundant subject prefixes while preserving speaker suffixes like `(ALEX)`.
+pub fn clean_podcast_result_title(input: &str) -> String {
+    static EP_PREFIX_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static LEADING_NUM_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static SUBJECT_PREFIX_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+
+    let trimmed = input.trim();
+    let without_mp3 = if trimmed
+        .get(trimmed.len().saturating_sub(4)..)
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".mp3"))
+    {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    };
+    let mut body = without_mp3
+        .replace('_', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let ep_prefix_re = EP_PREFIX_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)^(?:Podcast\s+EP\d{2}|EP\d{2}(?:\s*[-–—]\s*Podcast\s+EP\d{2})?)\s*[:–—\-]*\s*",
+        )
+        .expect("episode prefix re")
+    });
+    while ep_prefix_re.is_match(&body) {
+        let next = ep_prefix_re.replace(&body, "").trim().to_string();
+        if next == body {
+            break;
+        }
+        body = next;
+    }
+
+    let leading_num_re =
+        LEADING_NUM_RE.get_or_init(|| regex::Regex::new(r"^\d{2}\s+").expect("leading num re"));
+    body = leading_num_re.replace(&body, "").trim().to_string();
+
+    let subject_prefix_re = SUBJECT_PREFIX_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)^(?:Mathematik|Physik|Chemie|Biologie|Geschichte|Geografie|Deutsch|Englisch)(?:\s+und\s+(?:Mathematik|Physik|Chemie|Biologie|Geschichte|Geografie|Deutsch|Englisch))?[\s:–—\-]+",
+        )
+        .expect("subject prefix re")
+    });
+    let without_subject = subject_prefix_re.replace(&body, "").trim().to_string();
+    if without_subject.chars().count() >= 6 {
+        body = without_subject;
+    }
+
+    if body.is_empty() {
+        input.trim().to_string()
+    } else {
+        body
+    }
+}
+
+/// Clean a search result title according to its document kind.
+///
+/// All kinds get Markdown cleanup via [`clean_result_title`]; podcast and transcript titles
+/// additionally drop raw episode prefixes (`Podcast EP08:`, `EP08 — Podcast EP08: …`) so
+/// search and the CommandPalette never show duplicate episode labels.
+pub fn clean_result_title_for_kind(kind: &str, input: &str) -> String {
+    let cleaned = clean_result_title(input);
+    if matches!(kind, "podcast" | "transcript") {
+        clean_podcast_result_title(&cleaned)
+    } else {
+        cleaned
+    }
 }
 
 /// Strip Obsidian callout markers (`[!tip]`, `[!warning]`, etc.), embeds, and LaTeX delimiters
@@ -939,6 +1039,54 @@ pub fn clean_snippet_text(input: &str) -> String {
         .join(" ")
 }
 
+fn push_html_escaped_char(out: &mut String, ch: char) {
+    match ch {
+        '<' => out.push_str("&lt;"),
+        '>' => out.push_str("&gt;"),
+        '"' => out.push_str("&quot;"),
+        '\'' => out.push_str("&#x27;"),
+        '&' => out.push_str("&amp;"),
+        _ => out.push(ch),
+    }
+}
+
+/// Parse an HTML numeric character reference (`&#47;`, `&#x2F;`) at the start of `input`.
+/// Returns the decoded character and the number of bytes consumed. Control characters and
+/// invalid/surrogate code points are rejected so they stay escaped as literal text.
+fn parse_numeric_html_entity(input: &str) -> Option<(char, usize)> {
+    let rest = input.strip_prefix("&#")?;
+    let (radix, digits_src, prefix_len) =
+        if let Some(hex) = rest.strip_prefix('x').or_else(|| rest.strip_prefix('X')) {
+            (16u32, hex, 3usize)
+        } else {
+            (10u32, rest, 2usize)
+        };
+    let max_digits = if radix == 16 { 6 } else { 7 };
+    let digits_len = digits_src
+        .bytes()
+        .take(max_digits + 1)
+        .take_while(|b| {
+            if radix == 16 {
+                b.is_ascii_hexdigit()
+            } else {
+                b.is_ascii_digit()
+            }
+        })
+        .count();
+    if digits_len == 0 || digits_len > max_digits {
+        return None;
+    }
+    if digits_src.as_bytes().get(digits_len) != Some(&b';') {
+        return None;
+    }
+    let code = u32::from_str_radix(&digits_src[..digits_len], radix).ok()?;
+    let ch = char::from_u32(code)?;
+    if ch.is_control() {
+        return None;
+    }
+    Some((ch, prefix_len + digits_len + 1))
+}
+
 /// Strictly escape all HTML except literal `<mark>` and `</mark>` tags.
 /// Prevents any XSS even if a source document or highlight fragment contains raw HTML.
 pub fn sanitize_highlight_snippet(input: &str) -> String {
@@ -948,34 +1096,43 @@ pub fn sanitize_highlight_snippet(input: &str) -> String {
         if let Some(after) = rest.strip_prefix("<mark>") {
             escaped.push_str("<mark>");
             rest = after;
-        } else if let Some(after) = rest.strip_prefix("</mark>") {
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("</mark>") {
             escaped.push_str("</mark>");
             rest = after;
-        } else {
-            let ch = rest.chars().next().expect("non-empty");
-            match ch {
-                '<' => escaped.push_str("&lt;"),
-                '>' => escaped.push_str("&gt;"),
-                '"' => escaped.push_str("&quot;"),
-                '\'' => escaped.push_str("&#x27;"),
-                '&' => {
-                    // Preserve already HTML-encoded entities produced by OpenSearch `encoder: "html"`
-                    if rest.starts_with("&lt;")
-                        || rest.starts_with("&gt;")
-                        || rest.starts_with("&amp;")
-                        || rest.starts_with("&quot;")
-                        || rest.starts_with("&#x27;")
-                        || rest.starts_with("&#39;")
-                    {
-                        escaped.push('&');
-                    } else {
-                        escaped.push_str("&amp;");
-                    }
-                }
-                _ => escaped.push(ch),
-            }
-            rest = &rest[ch.len_utf8()..];
+            continue;
         }
+        let ch = rest.chars().next().expect("non-empty");
+        match ch {
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#x27;"),
+            '&' => {
+                // Preserve already HTML-encoded entities produced by OpenSearch `encoder: "html"`
+                if rest.starts_with("&lt;")
+                    || rest.starts_with("&gt;")
+                    || rest.starts_with("&amp;")
+                    || rest.starts_with("&quot;")
+                    || rest.starts_with("&#x27;")
+                    || rest.starts_with("&#39;")
+                {
+                    escaped.push('&');
+                } else if let Some((decoded, consumed)) = parse_numeric_html_entity(rest) {
+                    // OpenSearch/Lucene encodes `/` as `&#x2F;`; decode safe numeric entities
+                    // to characters (re-escaping HTML-special ones) so they never leak as
+                    // double-encoded text like `&amp;#x2F;`.
+                    push_html_escaped_char(&mut escaped, decoded);
+                    rest = &rest[consumed..];
+                    continue;
+                } else {
+                    escaped.push_str("&amp;");
+                }
+            }
+            _ => escaped.push(ch),
+        }
+        rest = &rest[ch.len_utf8()..];
     }
     escaped
 }
@@ -998,6 +1155,64 @@ mod tests {
         assert!(!clean.contains("<script>"));
         assert!(!clean.contains("<img"));
         assert!(clean.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn sanitize_highlight_decodes_numeric_entities_without_leaking() {
+        // Actual live fixture snippet: OpenSearch HTML-encodes `/` as `&#x2F;`.
+        let fixture = "Produkt-, Quotienten- und <mark>Kettenregel</mark>), Ableitungen von e^x, ln(x), sin(x), cos(x), die komplette Kurvendiskussion, Tangenten&#x2F;Normalen, Extremwertaufgaben";
+        let clean = sanitize_highlight_snippet(fixture);
+        assert!(clean.contains("Tangenten/Normalen"), "got: {clean}");
+        assert!(!clean.contains("&#x2F;"), "got: {clean}");
+        assert!(!clean.contains("&amp;#x2F;"), "got: {clean}");
+        assert!(clean.contains("<mark>Kettenregel</mark>"));
+
+        // Decimal and hex forms, apostrophes, and existing named entities stay valid.
+        assert_eq!(
+            sanitize_highlight_snippet("Tangenten&#47;Normalen"),
+            "Tangenten/Normalen"
+        );
+        assert_eq!(
+            sanitize_highlight_snippet("Atmung &amp; Photosynthese &lt; 500 m"),
+            "Atmung &amp; Photosynthese &lt; 500 m"
+        );
+        assert_eq!(
+            sanitize_highlight_snippet("f&#x27;(x) und 3&#39;"),
+            "f&#x27;(x) und 3&#39;"
+        );
+        assert_eq!(sanitize_highlight_snippet("f&#039;(x)"), "f&#x27;(x)");
+
+        // Numeric entities cannot smuggle markup into the output.
+        let dangerous = sanitize_highlight_snippet(
+            "&#x3C;script&#x3E;alert(1)&#x3C;/script&#x3E; <mark>sicher</mark>",
+        );
+        assert!(dangerous.contains("&lt;script&gt;"));
+        assert!(!dangerous.contains("<script"));
+        assert!(dangerous.contains("<mark>sicher</mark>"));
+        let img = sanitize_highlight_snippet("&#x3C;img src=x onerror=alert(1)&#x3E;");
+        assert!(!img.contains("<img"));
+        assert!(img.contains("&lt;img"));
+
+        // Legacy double-encoded input is only decoded once; malformed entities stay literal text.
+        assert_eq!(sanitize_highlight_snippet("&amp;#x2F;"), "&amp;#x2F;");
+        assert_eq!(
+            sanitize_highlight_snippet("&#xZZ; &#x2F"),
+            "&amp;#xZZ; &amp;#x2F"
+        );
+        assert_eq!(sanitize_highlight_snippet("&#0;"), "&amp;#0;");
+
+        // End-to-end highlight builder pipeline keeps the decoded slash.
+        let snippet = build_highlight_snippet(
+            &[
+                "Produkt-, Quotienten- und <mark>Kettenregel</mark>), Tangenten&#x2F;Normalen"
+                    .to_string(),
+            ],
+            None,
+            "",
+            "Kettenregel",
+        );
+        assert!(snippet.contains("Tangenten/Normalen"), "got: {snippet}");
+        assert!(!snippet.contains("&#x2F;"), "got: {snippet}");
     }
 
     #[test]
@@ -1071,6 +1286,103 @@ mod tests {
         // Titles are plain text; the helper does not generate or escape HTML markup.
         assert_eq!(clean_result_title("<b>fett</b> **x**"), "<b>fett</b> x");
         assert!(!clean_result_title("**x** `y`").contains('<'));
+    }
+
+    #[test]
+    fn clean_result_title_for_kind_strips_podcast_and_transcript_prefixes() {
+        // Actual live fixture strings.
+        assert_eq!(
+            clean_result_title_for_kind(
+                "podcast",
+                "Podcast EP08: Intuition hinter Ableiten, Kurvendiskussion, Optimierung & Integral"
+            ),
+            "Intuition hinter Ableiten, Kurvendiskussion, Optimierung & Integral"
+        );
+        assert_eq!(
+            clean_result_title_for_kind(
+                "transcript",
+                "EP08 — Podcast EP08: Intuition hinter Ableiten, Kurvendiskussion, Optimierung & Integral (ALEX)"
+            ),
+            "Intuition hinter Ableiten, Kurvendiskussion, Optimierung & Integral (ALEX)"
+        );
+        assert_eq!(
+            clean_result_title_for_kind(
+                "transcript",
+                "EP01 — Podcast EP01: Zelle, Osmose, Enzyme, Zellatmung & Photosynthese (ALEX)"
+            ),
+            "Zelle, Osmose, Enzyme, Zellatmung & Photosynthese (ALEX)"
+        );
+        assert_eq!(
+            clean_result_title_for_kind(
+                "podcast",
+                "Podcast EP07: Schwerpunkt Sommer 2027: China (+ Winter 2027 USA)"
+            ),
+            "Schwerpunkt Sommer 2027: China (+ Winter 2027 USA)"
+        );
+        assert_eq!(
+            clean_result_title_for_kind(
+                "podcast",
+                "Podcast EP20: Kapitel 4: Schweizer Geschichte 1848 bis heute"
+            ),
+            "Kapitel 4: Schweizer Geschichte 1848 bis heute"
+        );
+        assert_eq!(
+            clean_result_title_for_kind(
+                "podcast",
+                "EP08 – Podcast EP08: Analysis – Ableiten & Integrieren"
+            ),
+            "Analysis – Ableiten & Integrieren"
+        );
+        assert_eq!(
+            clean_result_title_for_kind(
+                "podcast",
+                "EP01 Podcast EP01: Zelle, Osmose, Enzyme, Zellatmung & Photosynthese"
+            ),
+            "Zelle, Osmose, Enzyme, Zellatmung & Photosynthese"
+        );
+        // Markdown is still stripped before podcast prefix cleanup.
+        assert_eq!(
+            clean_result_title_for_kind("podcast", "Podcast EP08: **Intuition** & `Ableitung`"),
+            "Intuition & Ableitung"
+        );
+        // Redundant subject prefixes match the frontend `cleanPodcastTitle` behavior.
+        assert_eq!(
+            clean_result_title_for_kind("podcast", "Mathematik: Analysis – Ableiten & Integrieren"),
+            "Analysis – Ableiten & Integrieren"
+        );
+        // Already-clean titles and non-podcast kinds keep their existing behavior.
+        assert_eq!(
+            clean_result_title_for_kind(
+                "podcast",
+                "Intuition hinter Ableiten, Kurvendiskussion, Optimierung & Integral"
+            ),
+            "Intuition hinter Ableiten, Kurvendiskussion, Optimierung & Integral"
+        );
+        assert_eq!(
+            clean_result_title_for_kind("chapter", "**Differentialrechnung** und `Kettenregel`"),
+            "Differentialrechnung und Kettenregel"
+        );
+        assert_eq!(
+            clean_result_title_for_kind("flashcard", "Was ist Photosynthese?"),
+            "Was ist Photosynthese?"
+        );
+        assert_eq!(
+            clean_result_title_for_kind("chapter", "Kapitel 03: Ableitung"),
+            "Kapitel 03: Ableitung"
+        );
+        // Unmistakable duplicate episode labels are stripped even without a podcast kind.
+        assert_eq!(
+            clean_result_title("Podcast EP08: Intuition & Integral"),
+            "Intuition & Integral"
+        );
+        assert_eq!(
+            clean_result_title("EP08 — Podcast EP08: Intuition (ALEX)"),
+            "Intuition (ALEX)"
+        );
+        assert_eq!(
+            clean_result_title("EP01 Podcast EP01: Zelle, Osmose, Enzyme"),
+            "Zelle, Osmose, Enzyme"
+        );
     }
 
     #[test]
@@ -1617,6 +1929,113 @@ mod tests {
         assert_eq!(outcome.hits[1].title, "Was ist Photosynthese?");
         // Title-only highlight equals the title and no source body exists -> empty snippet.
         assert_eq!(outcome.hits[1].snippet, "");
+    }
+
+    #[tokio::test]
+    async fn search_cleans_podcast_titles_and_highlight_entities_against_mock() {
+        let app = Router::new().route(
+            "/passerelle_content/_search",
+            post(|| async {
+                Json(json!({
+                    "hits": {
+                        "total": { "value": 3 },
+                        "hits": [
+                            {
+                                "_score": 9.0,
+                                "_source": {
+                                    "kind": "podcast",
+                                    "slug": "EP08_Mathematik_Analysis_Differential_und_Integral",
+                                    "subject_slug": "mathematik",
+                                    "title": "Podcast EP08: Intuition hinter Ableiten, Kurvendiskussion, Optimierung & Integral",
+                                    "body": "Ableitungen und Tangenten/Normalen"
+                                },
+                                "highlight": {
+                                    "body": ["Produkt-, Quotienten- und <mark>Kettenregel</mark>), Tangenten&#x2F;Normalen, Extremwertaufgaben"]
+                                }
+                            },
+                            {
+                                "_score": 8.0,
+                                "_source": {
+                                    "kind": "transcript",
+                                    "slug": "EP08_Mathematik_Analysis_Differential_und_Integral",
+                                    "subject_slug": "mathematik",
+                                    "title": "EP08 — Podcast EP08: Intuition hinter Ableiten, Kurvendiskussion, Optimierung & Integral (ALEX)",
+                                    "body": "Die Kettenregel hilft bei Tangenten/Normalen"
+                                },
+                                "highlight": {
+                                    "body": ["Die <mark>Kettenregel</mark> hilft bei Tangenten&#x2F;Normalen"]
+                                }
+                            },
+                            {
+                                "_score": 7.0,
+                                "_source": {
+                                    "kind": "chapter",
+                                    "slug": "03_Differentialrechnung_und_Kurvendiskussion",
+                                    "subject_slug": "mathematik",
+                                    "title": "**Differentialrechnung** und `Kettenregel`",
+                                    "body": "Die Kettenregel wird angewendet"
+                                },
+                                "highlight": {
+                                    "body": ["Die <mark>Kettenregel</mark> wird angewendet"]
+                                }
+                            }
+                        ]
+                    }
+                }))
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = OpenSearchClient::new(OpenSearchConfig {
+            url: format!("http://{addr}"),
+            username: None,
+            password: None,
+            ca_cert_path: None,
+        })
+        .unwrap();
+
+        let outcome = client
+            .search("Kettenregel", None, None, 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(outcome.total, 3);
+        assert_eq!(outcome.hits.len(), 3);
+
+        assert_eq!(outcome.hits[0].kind, "podcast");
+        assert_eq!(
+            outcome.hits[0].title,
+            "Intuition hinter Ableiten, Kurvendiskussion, Optimierung & Integral"
+        );
+        assert!(
+            outcome.hits[0].snippet.contains("Tangenten/Normalen"),
+            "got: {}",
+            outcome.hits[0].snippet
+        );
+        assert!(!outcome.hits[0].snippet.contains("&#x2F;"));
+        assert!(!outcome.hits[0].snippet.contains("&amp;#x2F;"));
+
+        assert_eq!(outcome.hits[1].kind, "transcript");
+        assert_eq!(
+            outcome.hits[1].title,
+            "Intuition hinter Ableiten, Kurvendiskussion, Optimierung & Integral (ALEX)"
+        );
+        assert!(
+            outcome.hits[1].snippet.contains("Tangenten/Normalen"),
+            "got: {}",
+            outcome.hits[1].snippet
+        );
+        assert!(!outcome.hits[1].snippet.contains("&#x2F;"));
+
+        assert_eq!(outcome.hits[2].kind, "chapter");
+        assert_eq!(
+            outcome.hits[2].title,
+            "Differentialrechnung und Kettenregel"
+        );
     }
 
     #[tokio::test]

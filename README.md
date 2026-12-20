@@ -128,9 +128,11 @@ Response JSON:
 `scanned`, `encrypted`, `upgraded`, `already_encrypted`, `failed`,
 `plaintext_bytes_encrypted` (total plaintext bytes of encrypted + upgraded objects),
 `ciphertext_bytes_written`, `media_backend`, and up to 20 `errors` entries
-(`{"rel_path": ..., "error": ...}`). Re-running is safe: on the live bucket (83 objects, all legacy
-`PSL1` v1) the first run is expected to report `scanned=83`, `upgraded=83`, `encrypted=0`,
-`already_encrypted=0`, and a second run `scanned=83`, `already_encrypted=83`, `upgraded=0`.
+(`{"rel_path": ..., "error": ...}`). Re-running is safe: the live bucket's 83 objects are
+already all `PSL2` v2, so a run reports `scanned=83`, `encrypted=0`, `upgraded=0`,
+`already_encrypted=83`, `failed=0` (the one-time migration from legacy `PSL1` v1 reported
+`scanned=83`, `upgraded=83`). Repeating the call is a no-op: any `PSL2` v2 object is validated
+and skipped.
 
 ## Content sync
 
