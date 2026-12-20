@@ -1,9 +1,9 @@
 use crate::auth::oidc::{generate_random_token, pkce_s256_challenge, sanitize_return_to};
 use crate::auth::session::{
     build_clear_oidc_state_cookie, build_clear_session_cookie, build_oidc_state_cookie,
-    build_session_cookie, consume_oidc_state, create_rotated_session, ensure_user_milestones,
-    extract_oidc_state_cookie, extract_session_cookie, hash_token, revoke_session,
-    store_oidc_state, upsert_user,
+    build_session_cookie, consume_oidc_state_bound, create_rotated_session, ensure_user_milestones,
+    extract_oidc_state_cookie, extract_session_cookie, revoke_session, store_oidc_state,
+    upsert_user,
 };
 use crate::auth::{has_required_role, RequireUser};
 use crate::error::{AppError, AppResult};
@@ -16,7 +16,6 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::Row;
-use subtle::ConstantTimeEq;
 
 pub fn auth_router() -> Router<AppState> {
     Router::new()
@@ -103,20 +102,11 @@ async fn callback(
         .as_deref()
         .ok_or_else(|| AppError::Unauthorized("missing authorization code".into()))?;
 
-    let consumed = consume_oidc_state(&state.pool, oauth_state).await?;
-
-    // Verify OIDC state is bound to this initiating browser cookie (login CSRF defense).
+    // Verify browser-binding cookie is present and matches BEFORE consuming the state row
+    // so a forged cross-browser callback cannot DoS a victim's legitimate login flow.
     let presented_binding = extract_oidc_state_cookie(&headers, &state.config)
         .ok_or_else(|| AppError::Unauthorized("missing OIDC state binding cookie".into()))?;
-    let expected_hash = consumed
-        .browser_binding_hash
-        .as_deref()
-        .ok_or_else(|| AppError::Unauthorized("missing OIDC state binding".into()))?;
-    let presented_hash = hash_token(&presented_binding);
-    let binding_ok: bool = presented_hash.ct_eq(expected_hash).into();
-    if !binding_ok {
-        return Err(AppError::Unauthorized("OIDC state binding mismatch".into()));
-    }
+    let consumed = consume_oidc_state_bound(&state.pool, oauth_state, &presented_binding).await?;
 
     let tokens = state
         .oidc

@@ -392,7 +392,7 @@ impl OpenSearchClient {
                         .get("subject_slug")
                         .and_then(Value::as_str)
                         .map(String::from),
-                    snippet: sanitize_highlight_snippet(&clean_search_text(raw_snippet)),
+                    snippet: sanitize_highlight_snippet(&clean_snippet_text(raw_snippet)),
                     rank: h.get("_score").and_then(Value::as_f64).unwrap_or(0.0),
                 });
             }
@@ -422,6 +422,80 @@ pub fn clean_search_text(input: &str) -> String {
     });
     s3.replace("$$", " ")
         .replace('$', "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Strip LaTeX commands and braces for user-facing `/suche` snippets while keeping `<mark>`
+/// highlight tags intact. Raw math tokens remain indexed via `clean_search_text` for search matching.
+pub fn clean_snippet_text(input: &str) -> String {
+    static WRAPPER_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static SQRT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static FRAC_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static CMD_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static SPACE_CMD_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+
+    let wrapper_re = WRAPPER_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"\\(?:text|mathrm|mathbf|mathit|mathbb|operatorname|mathcal|overline|underline|hat|vec|bar)\{([^{}]*)\}",
+        )
+        .expect("wrapper re")
+    });
+    let sqrt_re =
+        SQRT_RE.get_or_init(|| regex::Regex::new(r"\\sqrt\{([^{}]*)\}").expect("sqrt re"));
+    let frac_re = FRAC_RE.get_or_init(|| {
+        regex::Regex::new(r"\\[dt]?frac\{([^{}]*)\}\{([^{}]*)\}").expect("frac re")
+    });
+    let cmd_re = CMD_RE.get_or_init(|| regex::Regex::new(r"\\([a-zA-Z]+)").expect("cmd re"));
+    let space_cmd_re =
+        SPACE_CMD_RE.get_or_init(|| regex::Regex::new(r"\\[,;:! ]").expect("space cmd re"));
+
+    let mut s = clean_search_text(input);
+    // Run nested brace unwrapping up to 3 passes (handles e.g. `\frac{\text{CO}_2}{2}`).
+    for _ in 0..3 {
+        let next = wrapper_re.replace_all(&s, "$1").into_owned();
+        let next = sqrt_re.replace_all(&next, "√($1)").into_owned();
+        let next = frac_re.replace_all(&next, "$1/$2").into_owned();
+        if next == s {
+            break;
+        }
+        s = next;
+    }
+
+    let s = space_cmd_re.replace_all(&s, " ");
+    let s = cmd_re.replace_all(&s, |caps: &regex::Captures| match &caps[1] {
+        "times" => "×",
+        "cdot" => "·",
+        "approx" => "≈",
+        "neq" | "ne" => "≠",
+        "leq" | "le" => "≤",
+        "geq" | "ge" => "≥",
+        "pm" => "±",
+        "rightarrow" | "to" => "→",
+        "Rightarrow" => "⇒",
+        "leftrightarrow" => "↔",
+        "infty" => "∞",
+        "Delta" => "Δ",
+        "alpha" => "α",
+        "beta" => "β",
+        "gamma" => "γ",
+        "delta" => "δ",
+        "lambda" => "λ",
+        "mu" => "μ",
+        "pi" => "π",
+        "sigma" => "σ",
+        "omega" => "ω",
+        "sum" => "∑",
+        "int" => "∫",
+        "partial" => "∂",
+        "in" => "∈",
+        "notin" => "∉",
+        "subset" => "⊂",
+        _ => " ",
+    });
+
+    s.replace(['{', '}', '\\'], "")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -498,6 +572,25 @@ mod tests {
         assert!(!cleaned.contains("$$"));
         assert!(!cleaned.contains('$'));
         assert!(cleaned.contains("Zelle"));
+    }
+
+    #[test]
+    fn clean_snippet_text_strips_latex_commands_and_preserves_mark() {
+        let raw = r#"Die <mark>Photosynthese</mark> nutzt $$\frac{\text{CO}_2}{2} + \sqrt{x} \rightarrow \mathbb{R}$$ mit \alpha \times \beta"#;
+        let snippet = clean_snippet_text(raw);
+        assert!(snippet.contains("<mark>Photosynthese</mark>"));
+        assert!(snippet.contains("CO_2/2"));
+        assert!(snippet.contains("√(x)"));
+        assert!(snippet.contains("→"));
+        assert!(snippet.contains("R"));
+        assert!(snippet.contains("α × β"));
+        assert!(!snippet.contains("\\text"));
+        assert!(!snippet.contains("\\frac"));
+        assert!(!snippet.contains("\\mathbb"));
+        assert!(!snippet.contains("\\sqrt"));
+        assert!(!snippet.contains('{'));
+        assert!(!snippet.contains('}'));
+        assert!(!snippet.contains('\\'));
     }
 
     #[test]

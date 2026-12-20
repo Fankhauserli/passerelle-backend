@@ -441,6 +441,13 @@ struct GamificationEventBody {
     minutes_studied: Option<i32>,
 }
 
+/// Trim and truncate `ref_id` to at most 128 Unicode scalar values (never panics on multi-byte UTF-8).
+fn truncate_ref_id(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(128).collect::<String>())
+}
+
 async fn post_gamification_event(
     State(state): State<AppState>,
     RequireUser(user): RequireUser,
@@ -451,12 +458,7 @@ async fn post_gamification_event(
             "unsupported gamification event_type".into(),
         ));
     };
-    let ref_id = body
-        .ref_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| if s.len() > 128 { &s[..128] } else { s }.to_string());
+    let ref_id = truncate_ref_id(body.ref_id.as_deref());
     let minutes = body
         .minutes_studied
         .map(|m| m.clamp(0, 240))
@@ -465,6 +467,13 @@ async fn post_gamification_event(
     let daily_cap = daily_cap_for_event(&body.event_type);
 
     let mut tx = state.pool.begin().await?;
+
+    // Serialize daily-cap checks and inserts per (user, event_type, day) to prevent TOCTOU races.
+    let lock_key = format!("gamification:{}:{}:{}", user.id, body.event_type, today);
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(&lock_key)
+        .execute(&mut *tx)
+        .await?;
 
     // Check daily cap for this event type first (prevents XP farming!)
     let today_count: i64 = sqlx::query_scalar(
@@ -788,4 +797,26 @@ async fn build_gamification_snapshot(
         "achievements": achievements,
         "unlocked_achievements": unlocked_achievements,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_ref_id;
+
+    #[test]
+    fn truncate_ref_id_handles_multibyte_utf8_without_panicking() {
+        let emoji = "🎯".repeat(60); // 240 bytes, 60 chars
+        assert_eq!(
+            truncate_ref_id(Some(&emoji)).as_deref(),
+            Some(emoji.as_str())
+        );
+
+        let long_utf8 = format!("{}äöü{}", "a".repeat(126), "🧪".repeat(10));
+        let truncated = truncate_ref_id(Some(&long_utf8)).expect("non-empty");
+        assert_eq!(truncated.chars().count(), 128);
+        assert!(truncated.ends_with("äö"));
+
+        assert_eq!(truncate_ref_id(Some("   ")), None);
+        assert_eq!(truncate_ref_id(None), None);
+    }
 }

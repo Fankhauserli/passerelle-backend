@@ -5,6 +5,7 @@ use crate::error::{AppError, AppResult};
 use chrono::{DateTime, Duration, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 pub fn hash_token(token: &str) -> Vec<u8> {
@@ -95,21 +96,65 @@ pub async fn store_oidc_state(
     Ok(())
 }
 
-/// Atomically consume a single-use OIDC state (fails on replay or expiry).
-pub async fn consume_oidc_state(pool: &PgPool, state: &str) -> AppResult<ConsumedOidcState> {
+/// Verify browser-binding cookie hash BEFORE atomically consuming a single-use OIDC state,
+/// preventing forged cross-browser callbacks from burning a victim's legitimate login state.
+pub async fn consume_oidc_state_bound(
+    pool: &PgPool,
+    state: &str,
+    presented_binding: &str,
+) -> AppResult<ConsumedOidcState> {
     if state.trim().is_empty() {
         return Err(AppError::Unauthorized("missing OAuth state".into()));
     }
+    if presented_binding.trim().is_empty() {
+        return Err(AppError::Unauthorized(
+            "missing OIDC state binding cookie".into(),
+        ));
+    }
+
     let state_hash = hash_token(state);
+    let presented_hash = hash_token(presented_binding);
+
+    let peek = sqlx::query(
+        r#"
+        SELECT browser_binding_hash
+        FROM oidc_auth_states
+        WHERE state_hash = $1 AND consumed_at IS NULL AND expires_at > now()
+        "#,
+    )
+    .bind(&state_hash)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(peek_row) = peek else {
+        return Err(AppError::Unauthorized(
+            "invalid, expired, or already-used OAuth state".into(),
+        ));
+    };
+
+    let expected_hash: Option<Vec<u8>> = peek_row.try_get("browser_binding_hash")?;
+    let Some(expected_hash) = expected_hash else {
+        return Err(AppError::Unauthorized("missing OIDC state binding".into()));
+    };
+
+    let binding_ok: bool = presented_hash.ct_eq(&expected_hash).into();
+    if !binding_ok {
+        return Err(AppError::Unauthorized("OIDC state binding mismatch".into()));
+    }
+
     let row = sqlx::query(
         r#"
         UPDATE oidc_auth_states
         SET consumed_at = now()
-        WHERE state_hash = $1 AND consumed_at IS NULL AND expires_at > now()
+        WHERE state_hash = $1
+          AND browser_binding_hash = $2
+          AND consumed_at IS NULL
+          AND expires_at > now()
         RETURNING nonce, pkce_verifier, return_to, browser_binding_hash
         "#,
     )
-    .bind(state_hash)
+    .bind(&state_hash)
+    .bind(&presented_hash)
     .fetch_optional(pool)
     .await?;
 

@@ -84,7 +84,9 @@ impl FromRequestParts<AppState> for RequireUser {
                 return Err(AppError::Unauthorized("invalid or expired session".into()));
             };
 
-            // CSRF guard on ALL mutating cookie-authenticated requests
+            // CSRF guard on ALL mutating cookie-authenticated requests.
+            // GETs stay strictly read-only (no DB write); sessions enforce a 7d idle TTL
+            // (refreshed on mutating actions) and a 14d absolute TTL in `lookup_session`.
             if is_mutating_method(&parts.method) {
                 check_csrf(&parts.headers, &state.config)?;
                 if let Some(sid) = user.session_id {
