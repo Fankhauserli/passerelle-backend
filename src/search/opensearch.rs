@@ -556,7 +556,10 @@ impl OpenSearchClient {
                 let raw_title = src.get("title").and_then(Value::as_str).unwrap_or("");
                 let title = clean_result_title_for_kind(kind, raw_title);
                 let body_fragments = highlight_fragments(h, "body");
-                let title_fragment = highlight_fragments(h, "title").into_iter().next();
+                let title_fragment = highlight_fragments(h, "title")
+                    .into_iter()
+                    .next()
+                    .map(|fragment| clean_result_title_for_kind(kind, &fragment));
                 let source_body = src.get("body").and_then(Value::as_str).unwrap_or("");
                 let snippet =
                     build_highlight_snippet(&body_fragments, title_fragment, source_body, &title);
@@ -1938,7 +1941,7 @@ mod tests {
             post(|| async {
                 Json(json!({
                     "hits": {
-                        "total": { "value": 3 },
+                        "total": { "value": 4 },
                         "hits": [
                             {
                                 "_score": 9.0,
@@ -1978,6 +1981,19 @@ mod tests {
                                 "highlight": {
                                     "body": ["Die <mark>Kettenregel</mark> wird angewendet"]
                                 }
+                            },
+                            {
+                                "_score": 6.0,
+                                "_source": {
+                                    "kind": "transcript",
+                                    "slug": "EP02_Biologie_Genetik_DNA_und_Gentechnik",
+                                    "subject_slug": "biologie",
+                                    "title": "EP02 — Podcast EP02: DNA, Proteinbiosynthese, Meiose, Mendel & CRISPR (LINA)",
+                                    "body": "DNA, Proteinbiosynthese, Meiose, Mendel und CRISPR"
+                                },
+                                "highlight": {
+                                    "title": ["EP02 — Podcast EP02: <mark>DNA</mark>, Proteinbiosynthese, Meiose, Mendel &amp; CRISPR (LINA)"]
+                                }
                             }
                         ]
                     }
@@ -2003,8 +2019,8 @@ mod tests {
             .search("Kettenregel", None, None, 10, 0)
             .await
             .unwrap();
-        assert_eq!(outcome.total, 3);
-        assert_eq!(outcome.hits.len(), 3);
+        assert_eq!(outcome.total, 4);
+        assert_eq!(outcome.hits.len(), 4);
 
         assert_eq!(outcome.hits[0].kind, "podcast");
         assert_eq!(
@@ -2036,6 +2052,20 @@ mod tests {
             outcome.hits[2].title,
             "Differentialrechnung und Kettenregel"
         );
+
+        // Title-only transcript highlight must not leak the raw episode prefix into the snippet.
+        assert_eq!(outcome.hits[3].kind, "transcript");
+        assert_eq!(
+            outcome.hits[3].title,
+            "DNA, Proteinbiosynthese, Meiose, Mendel & CRISPR (LINA)"
+        );
+        assert!(
+            outcome.hits[3].snippet.contains("<mark>DNA</mark>"),
+            "got: {}",
+            outcome.hits[3].snippet
+        );
+        assert!(!outcome.hits[3].snippet.contains("Podcast EP02"));
+        assert!(!outcome.hits[3].snippet.contains("EP02 —"));
     }
 
     #[tokio::test]
