@@ -3,12 +3,15 @@ use crate::auth::session::{
     roles_denied, upsert_user,
 };
 use crate::auth::{verify_sync_token_ct, AuthMethod, AuthUser};
-use crate::error::AppError;
+use crate::error::{AppError, AppResult};
+use crate::http::auth_routes::{LEGAL_CONSENT_KEY, LEGAL_CONSENT_VERSION};
 use crate::http::security::check_csrf;
 use crate::AppState;
-use axum::extract::FromRequestParts;
+use axum::extract::{FromRequestParts, OriginalUri};
 use axum::http::request::Parts;
 use axum::http::{header, Method};
+use sqlx::PgPool;
+use uuid::Uuid;
 
 /// Authenticated learner (cookie BFF OR Capacitor Bearer JWT).
 /// Enforces:
@@ -128,8 +131,60 @@ impl FromRequestParts<AppState> for RequireUser {
             user
         };
 
+        if path_requires_legal_consent(request_path_for_consent(parts))
+            && !has_current_legal_consent(&state.pool, user.id).await?
+        {
+            return Err(AppError::Forbidden("legal consent required".into()));
+        }
+
         Ok(RequireUser(user))
     }
+}
+
+/// The `/api` router is mounted with `Router::nest`, whose `StripPrefix` layer rewrites
+/// `parts.uri` (e.g. `/api/study/...` becomes `/study/...`) before handlers/extractors run.
+/// `OriginalUri` preserves the full request path so the consent gate cannot be bypassed.
+fn request_path_for_consent(parts: &Parts) -> &str {
+    parts
+        .extensions
+        .get::<OriginalUri>()
+        .map(|original| original.0.path())
+        .unwrap_or_else(|| parts.uri.path())
+}
+
+/// Account profile, consent and export routes stay reachable before consent is accepted so
+/// existing users can read `/api/me`, accept via `/api/me/consent`, or exercise GDPR rights.
+/// Non-API routes (e.g. `/auth/logout`, health, metrics) are outside the consent gate.
+pub fn path_requires_legal_consent(path: &str) -> bool {
+    if !path.starts_with("/api/") {
+        return false;
+    }
+    if path == "/api/me"
+        || path.starts_with("/api/me/consent")
+        || path.starts_with("/api/me/export")
+    {
+        return false;
+    }
+    true
+}
+
+pub(crate) const HAS_CURRENT_LEGAL_CONSENT_SQL: &str = r#"
+SELECT EXISTS(
+    SELECT 1
+    FROM user_consents
+    WHERE user_id = $1 AND consent_key = $2 AND version = $3
+)
+"#;
+
+/// True iff the user has accepted the current required legal consent version.
+pub(crate) async fn has_current_legal_consent(pool: &PgPool, user_id: Uuid) -> AppResult<bool> {
+    let accepted = sqlx::query_scalar::<_, bool>(HAS_CURRENT_LEGAL_CONSENT_SQL)
+        .bind(user_id)
+        .bind(LEGAL_CONSENT_KEY)
+        .bind(LEGAL_CONSENT_VERSION)
+        .fetch_one(pool)
+        .await?;
+    Ok(accepted)
 }
 
 /// Separate admin sync auth extractor: ONLY accepts `SYNC_ADMIN_TOKEN`
@@ -181,4 +236,119 @@ pub fn is_mutating_method(method: &Method) -> bool {
         *method,
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legal_consent_gate_exempts_account_routes_and_non_api_paths() {
+        for path in [
+            "/api/me",
+            "/api/me/consent",
+            "/api/me/consent/extra",
+            "/api/me/export",
+            "/api/me/export/extra",
+            "/auth/logout",
+            "/auth/login",
+            "/health",
+            "/metrics",
+            "/",
+            "/api",
+        ] {
+            assert!(
+                !path_requires_legal_consent(path),
+                "{path} must remain reachable without legal consent"
+            );
+        }
+    }
+
+    #[test]
+    fn legal_consent_gate_requires_consent_for_other_api_routes() {
+        for path in [
+            "/api/",
+            "/api/dashboard",
+            "/api/study/guided-today",
+            "/api/study/sketches/chapter/01_Zellbiologie",
+            "/api/media/audio/EP01_Test.mp3",
+            "/api/me/",
+            "/api/me/other",
+        ] {
+            assert!(
+                path_requires_legal_consent(path),
+                "{path} must require current legal consent"
+            );
+        }
+    }
+
+    #[test]
+    fn consent_gate_uses_original_uri_when_axum_nest_strips_api_prefix() {
+        let (mut parts, _) = axum::http::Request::builder()
+            .uri("/api/study/guided-today")
+            .body(())
+            .unwrap()
+            .into_parts();
+        // Simulate axum's StripPrefix layer for Router::nest("/api", ...).
+        parts.uri = axum::http::Uri::from_static("/study/guided-today");
+        assert_eq!(
+            request_path_for_consent(&parts),
+            "/study/guided-today",
+            "fallback uses the (stripped) URI when no OriginalUri extension exists"
+        );
+        assert!(
+            !path_requires_legal_consent(request_path_for_consent(&parts)),
+            "stripped path alone would bypass the /api consent gate"
+        );
+        parts
+            .extensions
+            .insert(OriginalUri(axum::http::Uri::from_static(
+                "/api/study/guided-today",
+            )));
+        assert_eq!(request_path_for_consent(&parts), "/api/study/guided-today");
+        assert!(path_requires_legal_consent(request_path_for_consent(
+            &parts
+        )));
+
+        let (mut exempt_parts, _) = axum::http::Request::builder()
+            .uri("/me/export")
+            .body(())
+            .unwrap()
+            .into_parts();
+        exempt_parts
+            .extensions
+            .insert(OriginalUri(axum::http::Uri::from_static("/api/me/export")));
+        assert!(!path_requires_legal_consent(request_path_for_consent(
+            &exempt_parts
+        )));
+    }
+
+    #[test]
+    fn consent_gate_runs_after_auth_and_role_checks_before_success() {
+        let source = include_str!("middleware.rs");
+        let start = source.find("async fn from_request_parts(").unwrap();
+        let end = source.find("pub struct RequireAdminSync").unwrap();
+        assert!(start < end);
+        let extractor = &source[start..end];
+
+        let role_check = extractor.rfind("roles_denied(").expect("role policy check");
+        let consent_path = extractor
+            .find("path_requires_legal_consent(")
+            .expect("consent path gate");
+        let consent_query = extractor
+            .find("has_current_legal_consent(")
+            .expect("consent lookup");
+        let success = extractor
+            .rfind("Ok(RequireUser(user))")
+            .expect("successful extraction");
+        assert!(
+            role_check < consent_path && consent_path < consent_query && consent_query < success,
+            "consent gate must run after auth/role checks and before Ok(RequireUser)"
+        );
+        assert!(extractor.contains("AppError::Forbidden(\"legal consent required\".into())"));
+        assert!(HAS_CURRENT_LEGAL_CONSENT_SQL.contains("FROM user_consents"));
+        assert!(HAS_CURRENT_LEGAL_CONSENT_SQL.contains("user_id = $1"));
+        assert!(HAS_CURRENT_LEGAL_CONSENT_SQL.contains("consent_key = $2"));
+        assert!(HAS_CURRENT_LEGAL_CONSENT_SQL.contains("version = $3"));
+    }
 }

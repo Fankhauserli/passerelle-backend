@@ -134,6 +134,34 @@ already all `PSL2` v2, so a run reports `scanned=83`, `encrypted=0`, `upgraded=0
 `scanned=83`, `upgraded=83`). Repeating the call is a no-op: any `PSL2` v2 object is validated
 and skipped.
 
+## Account, legal consent & data-subject rights (Swiss revFADP / EU GDPR)
+
+Authenticated account endpoints live under `/api/me`:
+
+* `GET /api/me` returns the profile plus `legal_consent`:
+  `{ "required_version": "2026-12-23", "accepted": bool, "accepted_at": ... }`.
+  Acceptance is persisted in `user_consents` (migration `0005_legal_privacy.sql`); the latest row
+  for key `terms_privacy_age` decides `accepted`, which is true only for the current required
+  version.
+* `PATCH /api/me` updates `preferred_lang` / `theme` and returns the same `MeResponse`.
+* `POST /api/me/consent` with `{ "age_confirmed": true }` records acceptance of the current legal
+  consent version idempotently and returns the updated `MeResponse`. `age_confirmed: false` is
+  rejected with HTTP 422 (`VALIDATION_ERROR`).
+* `GET /api/me/export` returns a JSON data export (`format_version: 1`, `exported_at`, `profile`,
+  `consents`, plus arrays for every user-scoped study/gamification table) with
+  `Cache-Control: no-store` and `Content-Disposition: attachment; filename="passerelle-datenexport.json"`.
+  Session tokens and credential hashes are never included.
+* `DELETE /api/me` deletes the user row in a transaction (all user-scoped tables and sessions
+  cascade via `ON DELETE CASCADE`), clears the session cookie, and returns
+  `{ "ok": true, "deleted": true, "logout_url": ... }`.
+
+`/api/me`, `/api/me/consent`, and `/api/me/export` stay reachable without current legal consent so
+existing users can review their status and accept. Every other `/api/` route requires a stored
+consent matching the current required version, otherwise `RequireUser` rejects the request with
+HTTP 403 (`FORBIDDEN`, `"legal consent required"`). Unauthenticated requests still return 401, and
+role-denied requests still return 403 before any consent lookup/write. `/auth/logout` and non-API
+routes are outside the consent gate.
+
 ## Content sync
 
 `passerelle-sync --vault <vault> --supplements content/supplements --api-url <url> --token <token>`
