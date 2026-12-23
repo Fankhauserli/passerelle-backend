@@ -31,6 +31,19 @@ pub fn router() -> Router<AppState> {
         .route("/study/gamification/event", post(post_gamification_event))
 }
 
+// Daily review/event caps share Postgres's `CURRENT_DATE` with the DB session timezone used by
+// `TIMESTAMPTZ::date` casts, and all Rust-side streak/activity dates are derived from the same
+// DB date so the day boundary cannot drift from UTC midnight.
+const DB_TODAY_SQL: &str = "SELECT CURRENT_DATE";
+const DAILY_REVIEW_COUNT_SQL: &str = r#"
+    SELECT COUNT(*) FROM flashcard_review_logs
+    WHERE user_id = $1 AND reviewed_at::date = CURRENT_DATE
+"#;
+const DAILY_EVENT_COUNT_SQL: &str = r#"
+    SELECT COUNT(*) FROM gamification_events
+    WHERE user_id = $1 AND event_type = $2 AND created_at::date = CURRENT_DATE
+"#;
+
 // ---------------------------------------------------------------------------
 // Apple Pencil Sketches (strictly user_id-scoped)
 // ---------------------------------------------------------------------------
@@ -237,7 +250,9 @@ async fn get_guided_today(
     State(state): State<AppState>,
     RequireUser(user): RequireUser,
 ) -> AppResult<Json<Value>> {
-    let today = Utc::now().date_naive();
+    let today: NaiveDate = sqlx::query_scalar(DB_TODAY_SQL)
+        .fetch_one(&state.pool)
+        .await?;
 
     let prefs_row = sqlx::query(
         "SELECT weekly_hours_goal, focus_mode, daily_xp_goal, onboarding_completed FROM user_study_prefs WHERE user_id = $1",
@@ -265,13 +280,10 @@ async fn get_guided_today(
     .bind(user.id)
     .fetch_one(&state.pool)
     .await?;
-    let reviewed_today: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM flashcard_review_logs WHERE user_id = $1 AND reviewed_at::date = $2",
-    )
-    .bind(user.id)
-    .bind(today)
-    .fetch_one(&state.pool)
-    .await?;
+    let reviewed_today: i64 = sqlx::query_scalar(DAILY_REVIEW_COUNT_SQL)
+        .bind(user.id)
+        .fetch_one(&state.pool)
+        .await?;
 
     // Smart Daily Step 2: Top incomplete chapter prioritized by focus_mode
     let chapter_order = match focus_mode.as_str() {
@@ -464,10 +476,10 @@ async fn post_gamification_event(
         .minutes_studied
         .map(|m| m.clamp(0, 240))
         .unwrap_or(default_mins);
-    let today = Utc::now().date_naive();
     let daily_cap = daily_cap_for_event(&body.event_type);
 
     let mut tx = state.pool.begin().await?;
+    let today: NaiveDate = sqlx::query_scalar(DB_TODAY_SQL).fetch_one(&mut *tx).await?;
 
     // Serialize daily-cap checks and inserts per (user, event_type, day) to prevent TOCTOU races.
     let lock_key = format!("gamification:{}:{}:{}", user.id, body.event_type, today);
@@ -477,17 +489,11 @@ async fn post_gamification_event(
         .await?;
 
     // Check daily cap for this event type first (prevents XP farming!)
-    let today_count: i64 = sqlx::query_scalar(
-        r#"
-        SELECT COUNT(*) FROM gamification_events
-        WHERE user_id = $1 AND event_type = $2 AND created_at::date = $3
-        "#,
-    )
-    .bind(user.id)
-    .bind(&body.event_type)
-    .bind(today)
-    .fetch_one(&mut *tx)
-    .await?;
+    let today_count: i64 = sqlx::query_scalar(DAILY_EVENT_COUNT_SQL)
+        .bind(user.id)
+        .bind(&body.event_type)
+        .fetch_one(&mut *tx)
+        .await?;
 
     if today_count >= daily_cap {
         tx.rollback().await?;
@@ -802,7 +808,16 @@ async fn build_gamification_snapshot(
 
 #[cfg(test)]
 mod tests {
-    use super::truncate_ref_id;
+    use super::{truncate_ref_id, DAILY_EVENT_COUNT_SQL, DAILY_REVIEW_COUNT_SQL, DB_TODAY_SQL};
+
+    #[test]
+    fn daily_counts_use_db_current_date_boundary() {
+        assert_eq!(DB_TODAY_SQL, "SELECT CURRENT_DATE");
+        assert!(DAILY_REVIEW_COUNT_SQL.contains("reviewed_at::date = CURRENT_DATE"));
+        assert!(!DAILY_REVIEW_COUNT_SQL.contains("::date = $"));
+        assert!(DAILY_EVENT_COUNT_SQL.contains("created_at::date = CURRENT_DATE"));
+        assert!(!DAILY_EVENT_COUNT_SQL.contains("::date = $"));
+    }
 
     #[test]
     fn truncate_ref_id_handles_multibyte_utf8_without_panicking() {

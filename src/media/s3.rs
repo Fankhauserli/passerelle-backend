@@ -12,7 +12,7 @@ use url::Url;
 
 type HmacSha256 = Hmac<Sha256>;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct S3Config {
     pub endpoint: String,
     pub bucket: String,
@@ -20,6 +20,19 @@ pub struct S3Config {
     pub access_key_id: String,
     pub secret_access_key: String,
     pub force_path_style: bool,
+}
+
+impl std::fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Config")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"<redacted>")
+            .field("force_path_style", &self.force_path_style)
+            .finish()
+    }
 }
 
 #[derive(Clone)]
@@ -165,8 +178,8 @@ impl MediaStore for S3MediaStore {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let err_body = resp.text().await.unwrap_or_default();
-            tracing::error!(%status, %rel_path, err = %err_body, "S3 PutObject error");
+            // Never log raw S3 error bodies: they can echo signed request details or object data.
+            tracing::error!(%status, %rel_path, "S3 PutObject error");
             return Err(AppError::ServiceUnavailable(format!(
                 "S3 PutObject returned HTTP {status}"
             )));
@@ -276,6 +289,28 @@ mod tests {
 
     type MockBucket = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = CapturedLogs;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
     async fn spawn_mock_s3() -> (String, MockBucket) {
         let store: MockBucket = Arc::new(Mutex::new(HashMap::new()));
         let app = Router::new()
@@ -368,6 +403,67 @@ mod tests {
             secret_access_key: "test-sk".into(),
             force_path_style: true,
         }
+    }
+
+    #[tokio::test]
+    async fn put_object_error_log_omits_raw_s3_response_body() {
+        let app = Router::new().route(
+            "/passerelle-media/{kind}/{filename}",
+            put(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "RAW_S3_SECRET_ERROR_BODY signed-request-details",
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let s3 = S3MediaStore::new(s3_config(format!("http://{addr}"))).unwrap();
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(logs.clone())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+
+        let err = s3
+            .put_object("audio/EP01_Test.mp3", "audio/mpeg", b"payload")
+            .await
+            .unwrap_err();
+        drop(guard);
+
+        let log_text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(err.to_string().contains("500"));
+        assert!(!err.to_string().contains("RAW_S3_SECRET_ERROR_BODY"));
+        assert!(log_text.contains("S3 PutObject error"), "logs: {log_text}");
+        assert!(log_text.contains("audio/EP01_Test.mp3"), "logs: {log_text}");
+        assert!(
+            !log_text.contains("RAW_S3_SECRET_ERROR_BODY"),
+            "logs leaked raw S3 body: {log_text}"
+        );
+    }
+
+    #[test]
+    fn debug_redacts_secret_access_key_and_keeps_non_secret_metadata() {
+        let cfg = S3Config {
+            endpoint: "https://s3.example.test".into(),
+            bucket: "passerelle-media".into(),
+            region: "eu-central-1".into(),
+            access_key_id: "AKIA-TEST-ID".into(),
+            secret_access_key: "s3-super-secret-access-key".into(),
+            force_path_style: true,
+        };
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("s3-super-secret-access-key"));
+        assert!(debug.contains("<redacted>"));
+        assert!(debug.contains("S3Config"));
+        assert!(debug.contains("https://s3.example.test"));
+        assert!(debug.contains("passerelle-media"));
+        assert!(debug.contains("eu-central-1"));
     }
 
     #[tokio::test]

@@ -67,6 +67,25 @@ pub struct ConsumedOidcState {
     pub browser_binding_hash: Option<Vec<u8>>,
 }
 
+const STORE_OIDC_STATE_SQL: &str = r#"
+        INSERT INTO oidc_auth_states (state_hash, nonce, pkce_verifier, return_to, browser_binding_hash, expires_at)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        "#;
+const PEEK_OIDC_STATE_SQL: &str = r#"
+        SELECT browser_binding_hash
+        FROM oidc_auth_states
+        WHERE state_hash = $1 AND consumed_at IS NULL AND expires_at > now()
+        "#;
+const CONSUME_OIDC_STATE_SQL: &str = r#"
+        UPDATE oidc_auth_states
+        SET consumed_at = now()
+        WHERE state_hash = $1
+          AND browser_binding_hash = $2
+          AND consumed_at IS NULL
+          AND expires_at > now()
+        RETURNING nonce, pkce_verifier, return_to, browser_binding_hash
+        "#;
+
 pub async fn store_oidc_state(
     pool: &PgPool,
     state: &str,
@@ -79,20 +98,15 @@ pub async fn store_oidc_state(
     let state_hash = hash_token(state);
     let browser_binding_hash = hash_token(browser_binding);
     let expires_at = Utc::now() + Duration::minutes(ttl_minutes);
-    sqlx::query(
-        r#"
-        INSERT INTO oidc_auth_states (state_hash, nonce, pkce_verifier, return_to, browser_binding_hash, expires_at)
-        VALUES ($1, $2, $3, $4, $5, $6)
-        "#,
-    )
-    .bind(state_hash)
-    .bind(nonce)
-    .bind(pkce_verifier)
-    .bind(return_to)
-    .bind(browser_binding_hash)
-    .bind(expires_at)
-    .execute(pool)
-    .await?;
+    sqlx::query(STORE_OIDC_STATE_SQL)
+        .bind(state_hash)
+        .bind(nonce)
+        .bind(pkce_verifier)
+        .bind(return_to)
+        .bind(browser_binding_hash)
+        .bind(expires_at)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -115,16 +129,10 @@ pub async fn consume_oidc_state_bound(
     let state_hash = hash_token(state);
     let presented_hash = hash_token(presented_binding);
 
-    let peek = sqlx::query(
-        r#"
-        SELECT browser_binding_hash
-        FROM oidc_auth_states
-        WHERE state_hash = $1 AND consumed_at IS NULL AND expires_at > now()
-        "#,
-    )
-    .bind(&state_hash)
-    .fetch_optional(pool)
-    .await?;
+    let peek = sqlx::query(PEEK_OIDC_STATE_SQL)
+        .bind(&state_hash)
+        .fetch_optional(pool)
+        .await?;
 
     let Some(peek_row) = peek else {
         return Err(AppError::Unauthorized(
@@ -142,21 +150,11 @@ pub async fn consume_oidc_state_bound(
         return Err(AppError::Unauthorized("OIDC state binding mismatch".into()));
     }
 
-    let row = sqlx::query(
-        r#"
-        UPDATE oidc_auth_states
-        SET consumed_at = now()
-        WHERE state_hash = $1
-          AND browser_binding_hash = $2
-          AND consumed_at IS NULL
-          AND expires_at > now()
-        RETURNING nonce, pkce_verifier, return_to, browser_binding_hash
-        "#,
-    )
-    .bind(&state_hash)
-    .bind(&presented_hash)
-    .fetch_optional(pool)
-    .await?;
+    let row = sqlx::query(CONSUME_OIDC_STATE_SQL)
+        .bind(&state_hash)
+        .bind(&presented_hash)
+        .fetch_optional(pool)
+        .await?;
 
     let Some(row) = row else {
         return Err(AppError::Unauthorized(
@@ -426,5 +424,21 @@ mod tests {
             REVOKE_USER_SESSIONS_SQL,
             "UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL"
         );
+    }
+
+    #[test]
+    fn oidc_state_sql_binds_browser_cookie_and_enforces_single_use() {
+        assert!(STORE_OIDC_STATE_SQL.contains("browser_binding_hash"));
+        assert!(PEEK_OIDC_STATE_SQL.contains("SELECT browser_binding_hash"));
+        assert!(PEEK_OIDC_STATE_SQL.contains("state_hash = $1"));
+        assert!(PEEK_OIDC_STATE_SQL.contains("consumed_at IS NULL"));
+        assert!(PEEK_OIDC_STATE_SQL.contains("expires_at > now()"));
+        assert!(CONSUME_OIDC_STATE_SQL.contains("SET consumed_at = now()"));
+        assert!(CONSUME_OIDC_STATE_SQL.contains("state_hash = $1"));
+        assert!(CONSUME_OIDC_STATE_SQL.contains("browser_binding_hash = $2"));
+        assert!(CONSUME_OIDC_STATE_SQL.contains("consumed_at IS NULL"));
+        assert!(CONSUME_OIDC_STATE_SQL.contains("expires_at > now()"));
+        assert!(CONSUME_OIDC_STATE_SQL
+            .contains("RETURNING nonce, pkce_verifier, return_to, browser_binding_hash"));
     }
 }

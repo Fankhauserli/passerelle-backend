@@ -50,12 +50,23 @@ pub struct SearchOutcome {
     pub hits: Vec<SearchHit>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OpenSearchConfig {
     pub url: String,
     pub username: Option<String>,
     pub password: Option<String>,
     pub ca_cert_path: Option<String>,
+}
+
+impl std::fmt::Debug for OpenSearchConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenSearchConfig")
+            .field("url", &self.url)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("ca_cert_path", &self.ca_cert_path)
+            .finish()
+    }
 }
 
 #[derive(Clone)]
@@ -153,10 +164,8 @@ impl OpenSearchClient {
 
         if !resp.status().is_success() && resp.status() != reqwest::StatusCode::BAD_REQUEST {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "OpenSearch index creation failed ({status}): {body}"
-            ));
+            // Never include raw OpenSearch response bodies in errors/logs.
+            return Err(anyhow!("OpenSearch index creation failed ({status})"));
         }
         Ok(())
     }
@@ -302,8 +311,8 @@ impl OpenSearchClient {
 
             if !resp.status().is_success() {
                 let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(anyhow!("OpenSearch bulk failed ({status}): {body}"));
+                // Never include raw OpenSearch response bodies in errors/logs.
+                return Err(anyhow!("OpenSearch bulk failed ({status})"));
             }
 
             let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
@@ -1151,6 +1160,23 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
+    fn debug_redacts_password_and_keeps_non_secret_metadata() {
+        let cfg = OpenSearchConfig {
+            url: "https://opensearch.example.test:9200".into(),
+            username: Some("passerelle".into()),
+            password: Some("opensearch-super-secret-password".into()),
+            ca_cert_path: Some("/etc/ssl/ca.pem".into()),
+        };
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("opensearch-super-secret-password"));
+        assert!(debug.contains("<redacted>"));
+        assert!(debug.contains("OpenSearchConfig"));
+        assert!(debug.contains("https://opensearch.example.test:9200"));
+        assert!(debug.contains("passerelle"));
+        assert!(debug.contains("/etc/ssl/ca.pem"));
+    }
+
+    #[test]
     fn sanitize_highlight_preserves_only_mark_tags() {
         let dirty = r#"<script>alert(1)</script>Die <mark>Mitochondrien</mark> sind <img src=x onerror=alert(2)> Kraftwerke."#;
         let clean = sanitize_highlight_snippet(dirty);
@@ -1680,6 +1706,36 @@ mod tests {
         let empty =
             build_highlight_snippet(&[], Some("Photosynthese".to_string()), "", "Photosynthese");
         assert_eq!(empty, "");
+    }
+
+    #[tokio::test]
+    async fn index_creation_error_omits_raw_opensearch_response_body() {
+        let app = Router::new().route(
+            "/passerelle_content",
+            head(|| async { StatusCode::NOT_FOUND }).merge(put(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "RAW_OPENSEARCH_SECRET_BODY internal-details",
+                )
+            })),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = OpenSearchClient::new(OpenSearchConfig {
+            url: format!("http://{addr}"),
+            username: None,
+            password: None,
+            ca_cert_path: None,
+        })
+        .unwrap();
+        let err = client.ensure_index().await.unwrap_err().to_string();
+        assert!(err.contains("500"), "err: {err}");
+        assert!(!err.contains("RAW_OPENSEARCH_SECRET_BODY"), "err: {err}");
+        assert!(!err.contains("internal-details"), "err: {err}");
     }
 
     #[tokio::test]

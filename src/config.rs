@@ -8,7 +8,7 @@ pub const DEFAULT_PORT: u16 = 8080;
 pub const DEFAULT_METRICS_PORT: u16 = 9090;
 pub const MEDIA_ENCRYPTION_KEY_ENV: &str = "MEDIA_ENCRYPTION_KEY";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub db_conn_string: String,
     pub port: u16,
@@ -45,6 +45,47 @@ pub struct Config {
     pub valkey_url: Option<String>,
     pub valkey_addrs: Option<String>,
     pub valkey_password: Option<String>,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("db_conn_string", &"<redacted>")
+            .field("port", &self.port)
+            .field("metrics_port", &self.metrics_port)
+            .field("trusted_proxy_count", &self.trusted_proxy_count)
+            .field("oidc_issuer", &self.oidc_issuer)
+            .field("oidc_project_id", &self.oidc_project_id)
+            .field("oidc_client_id", &self.oidc_client_id)
+            .field("oidc_client_secret", &"<redacted>")
+            .field("oidc_mobile_client_id", &self.oidc_mobile_client_id)
+            .field("oidc_redirect_url", &self.oidc_redirect_url)
+            .field("frontend_origin", &self.frontend_origin)
+            .field("allowed_origins", &self.allowed_origins)
+            .field("cookie_secure", &self.cookie_secure)
+            .field("media_root", &self.media_root)
+            .field("session_secret", &"<redacted>")
+            .field("sync_admin_token", &"<redacted>")
+            .field("require_project_role", &self.require_project_role)
+            .field("required_roles", &self.required_roles)
+            .field("session_ttl_days", &self.session_ttl_days)
+            .field("oidc_state_ttl_minutes", &self.oidc_state_ttl_minutes)
+            .field("opensearch_url", &self.opensearch_url)
+            .field("opensearch_username", &self.opensearch_username)
+            .field("opensearch_password", &"<redacted>")
+            .field("opensearch_ca_cert", &self.opensearch_ca_cert)
+            .field("s3_endpoint", &self.s3_endpoint)
+            .field("s3_bucket", &self.s3_bucket)
+            .field("s3_region", &self.s3_region)
+            .field("s3_access_key_id", &self.s3_access_key_id)
+            .field("s3_secret_access_key", &"<redacted>")
+            .field("s3_force_path_style", &self.s3_force_path_style)
+            .field("media_encryption_key", &"<redacted>")
+            .field("valkey_url", &"<redacted>")
+            .field("valkey_addrs", &self.valkey_addrs)
+            .field("valkey_password", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Config {
@@ -366,6 +407,42 @@ mod tests {
             valkey_addrs: None,
             valkey_password: None,
         }
+    }
+
+    #[test]
+    fn debug_redacts_secret_fields_and_keeps_non_secret_metadata() {
+        let mut cfg = test_config();
+        let media_key_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let secrets = [
+            "db-password-super-secret-value",
+            "oidc-client-super-secret-value",
+            "session-super-secret-value",
+            "sync-token-super-secret-value",
+            "opensearch-super-secret-password",
+            "s3-super-secret-access-key",
+            "valkey-super-secret-password",
+            media_key_hex,
+        ];
+        cfg.db_conn_string =
+            "postgres://passerelle:db-password-super-secret-value@localhost/test".into();
+        cfg.oidc_client_secret = "oidc-client-super-secret-value".into();
+        cfg.session_secret = "session-super-secret-value".into();
+        cfg.sync_admin_token = "sync-token-super-secret-value".into();
+        cfg.opensearch_password = Some("opensearch-super-secret-password".into());
+        cfg.s3_secret_access_key = Some("s3-super-secret-access-key".into());
+        cfg.valkey_password = Some("valkey-super-secret-password".into());
+        cfg.media_encryption_key = Some(MediaEncryptionKey::from_hex(media_key_hex).unwrap());
+
+        let debug = format!("{cfg:?}");
+        for secret in secrets {
+            assert!(!debug.contains(secret), "Debug leaked secret: {secret}");
+        }
+        assert!(debug.contains("<redacted>"));
+        assert!(debug.matches("<redacted>").count() >= 7);
+        assert!(debug.contains("Config"));
+        assert!(debug.contains("https://auth.voyagera.ch"));
+        assert!(debug.contains("us-east-1"));
+        assert!(debug.contains("/data/media"));
     }
 
     #[test]

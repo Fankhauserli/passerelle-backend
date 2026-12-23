@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
-use url::Url;
+use url::{Host, Url};
 
 /// Strict asymmetric algorithm allowlist (rejects `none` and all HMAC `HS*`).
 pub const ALLOWED_ALGORITHMS: &[Algorithm] =
@@ -97,6 +97,7 @@ impl JwksClient {
             .await
             .clone()
             .ok_or_else(|| anyhow!("JWKS URI not configured"))?;
+        validate_oidc_url(&uri, "jwks_uri")?;
 
         let resp = self
             .http
@@ -211,8 +212,10 @@ impl OidcService {
 
     pub async fn discovery(&self) -> Result<OidcDiscovery> {
         if let Some(d) = self.discovery.read().await.clone() {
+            validate_discovery(&self.config.oidc_issuer, &d)?;
             return Ok(d);
         }
+        validate_oidc_url(&self.config.oidc_issuer, "issuer")?;
         let url = format!(
             "{}/.well-known/openid-configuration",
             self.config.oidc_issuer
@@ -227,14 +230,7 @@ impl OidcService {
             return Err(anyhow!("OIDC discovery returned status {}", resp.status()));
         }
         let doc: OidcDiscovery = resp.json().await.context("invalid OIDC discovery JSON")?;
-        let doc_issuer = doc.issuer.trim_end_matches('/');
-        if doc_issuer != self.config.oidc_issuer {
-            return Err(anyhow!(
-                "OIDC discovery issuer mismatch: expected {}, got {}",
-                self.config.oidc_issuer,
-                doc_issuer
-            ));
-        }
+        validate_discovery(&self.config.oidc_issuer, &doc)?;
         self.jwks.set_jwks_uri(doc.jwks_uri.clone()).await;
         *self.discovery.write().await = Some(doc.clone());
         Ok(doc)
@@ -413,6 +409,77 @@ impl OidcService {
     }
 }
 
+/// Narrow loopback allowance for local/test mock providers: exact 127.0.0.1, localhost, or ::1.
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip == std::net::Ipv4Addr::LOCALHOST,
+        Some(Host::Ipv6(ip)) => ip == std::net::Ipv6Addr::LOCALHOST,
+        None => false,
+    }
+}
+
+/// OIDC endpoints must use HTTPS; plain HTTP is allowed only for the narrow loopback hosts above.
+fn validate_oidc_url(raw: &str, label: &str) -> Result<Url> {
+    let url = Url::parse(raw).with_context(|| format!("invalid OIDC {label} URL"))?;
+    match url.scheme() {
+        "https" => {}
+        "http" if is_loopback_host(&url) => {}
+        scheme => return Err(anyhow!("OIDC {label} must use HTTPS (got scheme {scheme})")),
+    }
+    if url.host_str().is_none() {
+        return Err(anyhow!("OIDC {label} URL is missing a host"));
+    }
+    Ok(url)
+}
+
+fn validate_same_host(issuer: &Url, endpoint: &Url, label: &str) -> Result<()> {
+    let issuer_host = issuer
+        .host_str()
+        .ok_or_else(|| anyhow!("OIDC issuer URL is missing a host"))?;
+    let endpoint_host = endpoint
+        .host_str()
+        .ok_or_else(|| anyhow!("OIDC {label} URL is missing a host"))?;
+    if !issuer_host.eq_ignore_ascii_case(endpoint_host) {
+        return Err(anyhow!(
+            "OIDC {label} host {endpoint_host} does not match issuer host {issuer_host}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate discovery issuer consistency, HTTPS usage, and same-host authorization/token/JWKS URLs.
+fn validate_discovery(config_issuer: &str, doc: &OidcDiscovery) -> Result<()> {
+    let issuer_url = validate_oidc_url(config_issuer, "issuer")?;
+    let doc_issuer = doc.issuer.trim_end_matches('/');
+    validate_oidc_url(doc_issuer, "discovery issuer")?;
+    if doc_issuer != config_issuer {
+        return Err(anyhow!(
+            "OIDC discovery issuer mismatch: expected {}, got {}",
+            config_issuer,
+            doc_issuer
+        ));
+    }
+    for (label, raw) in [
+        (
+            "authorization_endpoint",
+            doc.authorization_endpoint.as_str(),
+        ),
+        ("token_endpoint", doc.token_endpoint.as_str()),
+        ("jwks_uri", doc.jwks_uri.as_str()),
+    ] {
+        let endpoint = validate_oidc_url(raw, label)?;
+        validate_same_host(&issuer_url, &endpoint, label)?;
+    }
+    if let Some(raw) = doc.userinfo_endpoint.as_deref() {
+        validate_oidc_url(raw, "userinfo_endpoint")?;
+    }
+    if let Some(raw) = doc.end_session_endpoint.as_deref() {
+        validate_oidc_url(raw, "end_session_endpoint")?;
+    }
+    Ok(())
+}
+
 pub fn generate_random_token(num_bytes: usize) -> String {
     let mut buf = vec![0u8; num_bytes];
     OsRng.fill_bytes(&mut buf);
@@ -457,6 +524,140 @@ pub fn sanitize_return_to(raw: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_config(issuer: &str) -> Arc<Config> {
+        Arc::new(Config {
+            db_conn_string: "postgres://localhost/test".into(),
+            port: 8080,
+            metrics_port: 9090,
+            trusted_proxy_count: 0,
+            oidc_issuer: issuer.into(),
+            oidc_project_id: "proj-123".into(),
+            oidc_client_id: "web-client".into(),
+            oidc_client_secret: "secret".into(),
+            oidc_mobile_client_id: "mobile-client".into(),
+            oidc_redirect_url: "https://passerelle.voyagera.ch/auth/callback".into(),
+            frontend_origin: "https://passerelle.voyagera.ch".into(),
+            allowed_origins: vec!["https://passerelle.voyagera.ch".into()],
+            cookie_secure: true,
+            media_root: std::path::PathBuf::from("/data/media"),
+            session_secret: "s".repeat(64),
+            sync_admin_token: "t".repeat(64),
+            require_project_role: true,
+            required_roles: vec!["passerelle:user".into(), "passerelle:admin".into()],
+            session_ttl_days: 14,
+            oidc_state_ttl_minutes: 5,
+            opensearch_url: None,
+            opensearch_username: None,
+            opensearch_password: None,
+            opensearch_ca_cert: None,
+            s3_endpoint: None,
+            s3_bucket: None,
+            s3_region: "us-east-1".into(),
+            s3_access_key_id: None,
+            s3_secret_access_key: None,
+            s3_force_path_style: true,
+            media_encryption_key: None,
+            valkey_url: None,
+            valkey_addrs: None,
+            valkey_password: None,
+        })
+    }
+
+    fn discovery_doc(issuer: &str) -> OidcDiscovery {
+        OidcDiscovery {
+            issuer: issuer.into(),
+            authorization_endpoint: format!("{issuer}/authorize"),
+            token_endpoint: format!("{issuer}/token"),
+            jwks_uri: format!("{issuer}/keys"),
+            end_session_endpoint: None,
+            userinfo_endpoint: None,
+        }
+    }
+
+    #[test]
+    fn discovery_accepts_https_same_host_and_loopback_http() {
+        let https_issuer = "https://auth.example.test";
+        assert!(validate_discovery(https_issuer, &discovery_doc(https_issuer)).is_ok());
+
+        for issuer in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            assert!(
+                validate_discovery(issuer, &discovery_doc(issuer)).is_ok(),
+                "loopback http issuer should be allowed: {issuer}"
+            );
+        }
+
+        // Optional endpoints still require HTTPS/loopback validation.
+        let mut doc = discovery_doc(https_issuer);
+        doc.end_session_endpoint = Some("https://auth.example.test/logout".into());
+        doc.userinfo_endpoint = Some("https://auth.example.test/userinfo".into());
+        assert!(validate_discovery(https_issuer, &doc).is_ok());
+    }
+
+    #[test]
+    fn discovery_rejects_http_non_loopback_and_cross_host_endpoints() {
+        // Non-loopback HTTP issuer/discovery is rejected.
+        let http_issuer = "http://auth.example.test";
+        assert!(validate_discovery(http_issuer, &discovery_doc(http_issuer)).is_err());
+
+        // Lookalike loopback domains and non-127.0.0.1 loopback addresses are rejected.
+        assert!(validate_oidc_url("http://localhost.evil.test", "issuer").is_err());
+        assert!(validate_oidc_url("http://127.0.0.2:8080", "issuer").is_err());
+        assert!(validate_oidc_url("http://[::ffff:127.0.0.1]:8080", "issuer").is_err());
+
+        let issuer = "https://auth.example.test";
+
+        // HTTPS issuer but plain-HTTP discovered endpoint is rejected.
+        let mut doc = discovery_doc(issuer);
+        doc.authorization_endpoint = "http://auth.example.test/authorize".into();
+        assert!(validate_discovery(issuer, &doc).is_err());
+
+        // HTTPS issuer but optional endpoint downgraded to non-loopback HTTP is rejected.
+        let mut doc = discovery_doc(issuer);
+        doc.userinfo_endpoint = Some("http://auth.example.test/userinfo".into());
+        assert!(validate_discovery(issuer, &doc).is_err());
+
+        // Cross-host authorization/token/JWKS endpoints are rejected.
+        let mut doc = discovery_doc(issuer);
+        doc.authorization_endpoint = "https://evil.example/authorize".into();
+        assert!(validate_discovery(issuer, &doc).is_err());
+
+        let mut doc = discovery_doc(issuer);
+        doc.token_endpoint = "https://evil.example/token".into();
+        assert!(validate_discovery(issuer, &doc).is_err());
+
+        let mut doc = discovery_doc(issuer);
+        doc.jwks_uri = "https://evil.example/keys".into();
+        assert!(validate_discovery(issuer, &doc).is_err());
+
+        // Discovered issuer mismatch remains rejected.
+        let mut doc = discovery_doc(issuer);
+        doc.issuer = "https://other.example.test".into();
+        assert!(validate_discovery(issuer, &doc).is_err());
+    }
+
+    #[tokio::test]
+    async fn cached_discovery_is_revalidated_before_use() {
+        let issuer = "https://auth.example.test";
+        let mut doc = discovery_doc(issuer);
+        doc.jwks_uri = "https://evil.example/keys".into();
+        let jwks = JwksClient::new(reqwest::Client::new(), None);
+        let service = OidcService::with_discovery_and_jwks(test_config(issuer), doc, jwks);
+        assert!(service.discovery().await.is_err());
+
+        let loopback_issuer = "http://127.0.0.1:65535";
+        let jwks = JwksClient::new(reqwest::Client::new(), None);
+        let service = OidcService::with_discovery_and_jwks(
+            test_config(loopback_issuer),
+            discovery_doc(loopback_issuer),
+            jwks,
+        );
+        assert!(service.discovery().await.is_ok());
+    }
 
     #[test]
     fn pkce_challenge_is_url_safe_sha256_base64() {

@@ -134,6 +134,15 @@ pub async fn upsert_content_batch(
     }
 }
 
+/// Unchanged documents are skipped unless `force_resync` explicitly requests re-upsert.
+fn should_skip_document(
+    force_resync: bool,
+    existing_hash: Option<&str>,
+    incoming_hash: &str,
+) -> bool {
+    !force_resync && existing_hash == Some(incoming_hash)
+}
+
 async fn upsert_content_inner(
     pool: &PgPool,
     payload: &SyncContentPayload,
@@ -185,9 +194,11 @@ async fn upsert_content_inner(
 
     // 3. Documents
     for doc in &payload.documents {
-        if !payload.force_resync
-            && existing_hashes.get(&doc.slug).map(String::as_str) == Some(doc.content_hash.as_str())
-        {
+        if should_skip_document(
+            payload.force_resync,
+            existing_hashes.get(&doc.slug).map(String::as_str),
+            &doc.content_hash,
+        ) {
             unchanged += 1;
             continue;
         }
@@ -737,4 +748,40 @@ pub async fn store_media_via_store(
     .await?;
 
     Ok(actual_sha)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn force_resync_bypasses_unchanged_hash_skip() {
+        assert!(should_skip_document(false, Some("same-hash"), "same-hash"));
+        assert!(!should_skip_document(true, Some("same-hash"), "same-hash"));
+        assert!(!should_skip_document(false, Some("old-hash"), "new-hash"));
+        assert!(!should_skip_document(false, None, "new-hash"));
+    }
+
+    #[test]
+    fn sync_payload_deserializes_force_resync_with_false_default() {
+        let base = serde_json::json!({
+            "sync_batch_id": "00000000-0000-0000-0000-000000000001",
+            "subjects": [],
+            "documents": [],
+            "objectives": [],
+            "probetests": [],
+            "podcasts": [],
+            "flashcards": [],
+            "schedule_weeks": []
+        });
+        let without_force: SyncContentPayload =
+            serde_json::from_value(base.clone()).expect("payload without force_resync");
+        assert!(!without_force.force_resync);
+
+        let mut with_force = base;
+        with_force["force_resync"] = serde_json::json!(true);
+        let forced: SyncContentPayload =
+            serde_json::from_value(with_force).expect("payload with force_resync");
+        assert!(forced.force_resync);
+    }
 }

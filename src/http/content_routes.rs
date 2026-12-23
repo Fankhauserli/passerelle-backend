@@ -1432,3 +1432,35 @@ async fn search(
     }
     Ok(Json(response))
 }
+
+#[cfg(test)]
+mod tests {
+    const SOURCE: &str = include_str!("content_routes.rs");
+
+    fn list_probetests_source() -> &'static str {
+        let start = SOURCE
+            .find("async fn list_probetests(")
+            .expect("list_probetests handler");
+        let end = SOURCE
+            .find("async fn get_probetest(")
+            .expect("get_probetest handler");
+        assert!(start < end);
+        &SOURCE[start..end]
+    }
+
+    #[test]
+    fn list_probetests_exposes_sort_order_latest_attempt_and_document_slug() {
+        let body = list_probetests_source();
+        assert!(body.contains("pm.document_slug"));
+        assert!(body.contains("pm.sort_order"));
+        assert!(body.contains("ORDER BY pm.sort_order ASC"));
+        assert!(body.contains("SELECT DISTINCT ON (pa.document_slug)"));
+        assert!(body.contains("ORDER BY pa.document_slug, pa.started_at DESC, pa.id DESC"));
+
+        assert!(body.contains("\"slug\": slug,"));
+        assert!(body.contains("\"sort_order\": r.get::<i16, _>(\"sort_order\"),"));
+        assert!(body.contains("\"latest_attempt\": latest_attempt,"));
+        assert!(body.contains("\"document_slug\": slug,"));
+        assert!(body.contains("\"latest_attempt\": latest_attempt"));
+    }
+}

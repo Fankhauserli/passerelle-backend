@@ -317,3 +317,54 @@ async fn patch_me(
         roles: user.roles,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    const SOURCE: &str = include_str!("auth_routes.rs");
+
+    fn callback_source() -> &'static str {
+        let start = SOURCE.find("async fn callback(").expect("callback handler");
+        let end = SOURCE.find("async fn logout(").expect("logout handler");
+        assert!(start < end);
+        &SOURCE[start..end]
+    }
+
+    #[test]
+    fn oidc_callback_binds_cookie_before_consuming_state_and_exchanging_code() {
+        let callback = callback_source();
+        let extract_cookie = callback
+            .find("extract_oidc_state_cookie")
+            .expect("state binding cookie extraction");
+        let consume_state = callback
+            .find("consume_oidc_state_bound")
+            .expect("browser-bound state consumption");
+        let exchange = callback.find("exchange_code").expect("token exchange");
+        assert!(
+            extract_cookie < consume_state && consume_state < exchange,
+            "callback must require binding cookie, then consume state, then exchange code"
+        );
+        assert!(callback.contains("missing OIDC state binding cookie"));
+    }
+
+    #[test]
+    fn oidc_callback_persists_roles_and_revokes_all_sessions_on_role_denial() {
+        let callback = callback_source();
+        let upsert = callback
+            .find("upsert_user(")
+            .expect("authoritative role upsert");
+        let denied = callback.find("roles_denied(").expect("role policy check");
+        let revoke = callback
+            .find("revoke_user_sessions(")
+            .expect("session revocation on denied login");
+        let create_session = callback
+            .find("create_rotated_session(")
+            .expect("session creation");
+        assert!(
+            upsert < denied && denied < revoke && revoke < create_session,
+            "roles must be overwritten before the role gate; denied logins revoke sessions before creating new ones"
+        );
+        assert!(callback.contains("if roles_denied("));
+        assert!(callback.contains("revoke_user_sessions(&state.pool, user_id).await?;"));
+        assert!(callback.contains("AppError::Forbidden("));
+    }
+}
